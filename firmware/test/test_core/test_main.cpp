@@ -3175,8 +3175,8 @@ void test_a_choice_the_user_took_back_makes_way_after_a_while() {
   }
   // The other node may not have heard of these yet.
   TEST_ASSERT_FALSE(autoProxy.setControl(monitor, kFar, ProxyControl::Never, ProxyDirection::Both, 5 * kMinute));
-  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Never, ProxyDirection::Both,
-                                        kMinute + kAutoStampKeepUs));
+  TEST_ASSERT_TRUE(
+      autoProxy.setControl(monitor, kFar, ProxyControl::Never, ProxyDirection::Both, kMinute + kAutoStampKeepUs));
   TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Never);
 }
 

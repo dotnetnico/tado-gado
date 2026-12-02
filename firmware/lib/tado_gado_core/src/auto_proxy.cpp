@@ -203,8 +203,8 @@ bool AutoProxy::rejected(const uint8_t* prefix) const {
   return entry != nullptr && (entry->flags & kRejected) != 0;
 }
 
-bool AutoProxy::setControl(LinkMonitor& monitor, const uint8_t* prefix, ProxyControl control,
-                           ProxyDirection direction, uint64_t nowUs) {
+bool AutoProxy::setControl(LinkMonitor& monitor, const uint8_t* prefix, ProxyControl control, ProxyDirection direction,
+                           uint64_t nowUs) {
   const bool listed = monitor.isProxied(prefix);
   if (control == ProxyControl::Always && !listed && monitor.proxiedCount() >= kMaxProxied) {
     return false;
