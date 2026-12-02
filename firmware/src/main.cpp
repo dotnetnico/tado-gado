@@ -156,7 +156,7 @@ void setup() {
 
   Settings settings = loadSettings();
   radio::start({settings.channel, settings.fsctrl0, settings.pa, settings.proxied, settings.proxiedCount,
-                settings.names, settings.proxiedDirection});
+                settings.names, settings.proxiedDirection, settings.autoState, settings.autoStateLength});
 
   const String token = connectWifi(erase, settings.adminToken);
   if (token != settings.adminToken) {

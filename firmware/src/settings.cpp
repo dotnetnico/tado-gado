@@ -33,6 +33,8 @@ Settings loadSettings() {
   // Absent before v0.9.0: then every device is served both ways, as it was.
   preferences.getBytes("proxydir", settings.proxiedDirection, sizeof(settings.proxiedDirection));
   preferences.getBytes("names", settings.names, sizeof(settings.names));
+  // Absent before auto proxy: then it is off, and every proxied device is the user's.
+  settings.autoStateLength = preferences.getBytes("auto", settings.autoState, sizeof(settings.autoState));
   preferences.end();
   return settings;
 }
@@ -71,6 +73,13 @@ void saveNames(const tadogado::NameTable::Entry* names) {
   Preferences preferences;
   preferences.begin(kNamespace, false);
   preferences.putBytes("names", names, sizeof(tadogado::NameTable::Entry) * tadogado::NameTable::kCapacity);
+  preferences.end();
+}
+
+void saveAutoProxy(const uint8_t* state, size_t length) {
+  Preferences preferences;
+  preferences.begin(kNamespace, false);
+  preferences.putBytes("auto", state, length);
   preferences.end();
 }
 

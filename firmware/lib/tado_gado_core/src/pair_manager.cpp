@@ -25,6 +25,8 @@ constexpr uint8_t kNameReplaces = 1;
 // ACKs go out in batches: few datagrams, and news well within the 3 s a frame waits.
 constexpr uint64_t kAcksIntervalUs = 250000;
 constexpr size_t kNamesPerHello = 4;
+// How often the valve node repeats the settings of auto proxy.
+constexpr uint64_t kAutoSyncIntervalUs = 60000000;
 
 bool sameId(const uint8_t* a, const uint8_t* b) { return std::memcmp(a, b, kNodeIdLen) == 0; }
 
@@ -72,6 +74,13 @@ PairStatus PairManager::status(uint64_t nowUs) const {
   out.wanted = wanted_;
   out.role = role_;
   return out;
+}
+
+bool PairManager::decidesAuto(uint64_t nowUs) const {
+  if (!hasPeer_) {
+    return true;
+  }
+  return peerAlive(nowUs) && hasAssignment_ && role_ == Role::Valve;
 }
 
 bool PairManager::isDecider() const { return std::memcmp(nodeId_, peerId_, kNodeIdLen) < 0; }
@@ -148,6 +157,15 @@ void PairManager::syncProxied() {
   if (hasPeer_) {
     send(PairType::Proxied, payload, 1 + count * kPairProxiedEntryLen, false);
   }
+}
+
+void PairManager::syncAuto() {
+  if (autoProxy_ == nullptr || !hasPeer_) {
+    return;
+  }
+  uint8_t payload[kAutoStateMax];
+  const size_t length = autoProxy_->save(payload);
+  send(PairType::Auto, payload, length, false);
 }
 
 void PairManager::sendAcks(uint64_t nowUs) {
@@ -337,6 +355,9 @@ void PairManager::onPeerMessage(const PairHeader& header, const uint8_t* payload
     case PairType::Name:
       onName(payload, length);
       return;
+    case PairType::Auto:
+      onAuto(payload, length, nowUs);
+      return;
     default:
       return;
   }
@@ -410,6 +431,27 @@ void PairManager::onName(const uint8_t* payload, size_t length) {
     return;
   }
   namesChanged_ = true;
+}
+
+void PairManager::onAuto(const uint8_t* payload, size_t length, uint64_t nowUs) {
+  if (autoProxy_ == nullptr) {
+    return;
+  }
+  uint8_t current[kAutoStateMax];
+  if (autoProxy_->save(current) == length && std::memcmp(current, payload, length) == 0) {
+    return;  // Nothing to write to flash.
+  }
+  if (!autoProxy_->load(payload, length, nowUs)) {
+    rejected_++;
+    return;
+  }
+  autoChanged_ = true;
+}
+
+bool PairManager::takeAutoChanged() {
+  const bool changed = autoChanged_;
+  autoChanged_ = false;
+  return changed;
 }
 
 bool PairManager::takeNamesChanged() {
@@ -517,6 +559,13 @@ void PairManager::tick(uint64_t nowUs) {
   }
   elect(nowUs);
   updateRole(nowUs);
+  if (autoProxy_ != nullptr && hasPeer_ && decidesAuto(nowUs) && nowUs >= nextAutoSyncUs_) {
+    nextAutoSyncUs_ = nowUs + kAutoSyncIntervalUs;
+    syncAuto();
+    if (autoProxy_->enabled()) {
+      syncProxied();
+    }
+  }
 
   if (wanted_ && role_ != Role::Single) {
     if (startPending_) {

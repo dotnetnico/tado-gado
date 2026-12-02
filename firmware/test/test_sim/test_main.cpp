@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string>
 
+#include "auto_proxy.h"
 #include "name_table.h"
 #include "sim.h"
 #include "status_json.h"
@@ -572,6 +573,39 @@ void test_proxy_toward_the_bridge_only_leaves_the_bridges_frames_alone() {
   delete net;
 }
 
+// Auto proxy on what a node in monitor mode heard: it picks the far valve, toward the
+// valve only, and once the user switches to proxy the bridge's commands reach it.
+void test_auto_proxy_picks_the_far_valve_and_the_proxy_then_reaches_it() {
+  Network* net = build(false, {});
+  for (int i = 0; i < 36; i++) {
+    net->hub->sendDownlink(kFarEui, bytesOf("set point"), seconds(0.3));
+    net->world.run(seconds(9.0));
+    net->hub->sendDownlink(kNearEui, bytesOf("set point"), seconds(0.7));
+    net->world.run(seconds(4.0));
+    net->world.now += seconds(200.0);  // Nothing happens between the commands.
+  }
+  tadogado::AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  tadogado::AutoDecision decision = {};
+  bool changed = false;
+  for (int i = 0; i < 3 && !changed; i++) {
+    changed = autoProxy.evaluate(net->proxy->monitor, &net->proxy->engine, true, net->proxy->nowUs(), decision);
+    net->world.now += static_cast<int64_t>(tadogado::kAutoEvalUs);
+  }
+  TEST_ASSERT_TRUE(changed);
+  TEST_ASSERT_EQUAL_MEMORY(kFar.data(), decision.device, tadogado::kPrefixLen);
+  TEST_ASSERT_TRUE(decision.direction == tadogado::ProxyDirection::ToValve);
+  TEST_ASSERT_FALSE(net->proxy->monitor.isProxied(kNear.data()));
+  TEST_ASSERT_EQUAL(0, net->proxy->sent);  // Auto changed the list, not the mode.
+
+  net->proxy->engine.setProxyMode(true);
+  net->hub->sendDownlink(kFarEui, bytesOf("set point"), seconds(0.3));
+  net->world.run(seconds(4.0));
+  TEST_ASSERT_TRUE(net->hub->downlinkResults.back().acked);
+  TEST_ASSERT_EQUAL(1, net->proxy->engine.counters().downlinksDelivered);
+  delete net;
+}
+
 }  // namespace
 
 void setUp() {}
@@ -610,5 +644,6 @@ int main() {
   RUN_TEST(test_pair_counts_nothing_when_the_valve_only_hears_the_proxy);
   RUN_TEST(test_proxy_toward_the_valve_only_leaves_its_frames_alone);
   RUN_TEST(test_proxy_toward_the_bridge_only_leaves_the_bridges_frames_alone);
+  RUN_TEST(test_auto_proxy_picks_the_far_valve_and_the_proxy_then_reaches_it);
   return UNITY_END();
 }

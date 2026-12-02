@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 
+#include "auto_proxy.h"
 #include "link_monitor.h"
 #include "name_table.h"
 
@@ -18,6 +19,9 @@ struct Settings {
   // A tadogado::ProxyDirection per device: 0 both ways, 1 to the valve, 2 to the bridge.
   uint8_t proxiedDirection[tadogado::kMaxProxied];
   tadogado::NameTable::Entry names[tadogado::NameTable::kCapacity];
+  // Auto proxy: on or off, and the user's choice per device (tadogado::AutoProxy::save).
+  uint8_t autoState[tadogado::kAutoStateMax];
+  size_t autoStateLength;
 };
 
 Settings loadSettings();
@@ -28,6 +32,7 @@ void savePower(uint8_t pa);
 void saveAdminToken(const String& token);
 void saveProxied(const uint8_t* prefixes, const uint8_t* directions, size_t count);
 void saveNames(const tadogado::NameTable::Entry* names);
+void saveAutoProxy(const uint8_t* state, size_t length);
 void eraseSettings();
 // A factory reset is asked for before a restart and done after it. The request is kept
 // until eraseDone(), so losing power halfway does not leave half of the settings.

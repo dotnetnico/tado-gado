@@ -12,13 +12,15 @@
 // and alone a node cannot deliver.
 //
 // The nodes also share what they measure and what the user set: the ACKs each heard,
-// so both count a frame as answered when either heard the answer, and the names of the
-// devices.
+// so both count a frame as answered when either heard the answer, the names of the
+// devices, and the settings of auto proxy. Only the valve node runs auto proxy: it alone
+// can tell whether the proxy helps a device.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
+#include "auto_proxy.h"
 #include "link_monitor.h"
 #include "name_table.h"
 #include "pair_protocol.h"
@@ -73,6 +75,17 @@ class PairManager : public PeerSink {
   // True once after the peer replaced the list, so it can be saved.
   bool takeProxiedChanged();
 
+  // The settings of auto proxy to share. A node sends them when the user changes them
+  // and after auto changed the list; the valve node also repeats them, with the list,
+  // so a lost datagram heals. The latest to arrive replaces the other node's.
+  void setAutoProxy(AutoProxy* autoProxy) { autoProxy_ = autoProxy; }
+  void syncAuto();
+  // True once after the peer replaced the settings, so they can be saved.
+  bool takeAutoChanged();
+  // True if this node runs auto proxy: on its own, or as the valve node of a pair whose
+  // peer is alive. A node that had a peer and lost it waits, as does one without roles.
+  bool decidesAuto(uint64_t nowUs) const;
+
   // The names to share. Each node sends its names when it finds the other; a node keeps
   // its own name for a device. A name the user sets or clears goes to the other node and
   // replaces its name there.
@@ -107,6 +120,7 @@ class PairManager : public PeerSink {
   void onProxied(const uint8_t* payload, size_t length);
   void onAcks(const uint8_t* payload, size_t length, uint64_t nowUs);
   void onName(const uint8_t* payload, size_t length);
+  void onAuto(const uint8_t* payload, size_t length, uint64_t nowUs);
   void sendAcks(uint64_t nowUs);
   void sendNameEntry(const uint8_t* prefix, const char* name, bool replace);
   void syncNames();
@@ -149,6 +163,9 @@ class PairManager : public PeerSink {
   size_t nameSyncNext_ = NameTable::kCapacity;  // Nothing to send until a peer appears.
   size_t nameRepeatNext_ = 0;
   bool namesChanged_ = false;
+  AutoProxy* autoProxy_ = nullptr;
+  bool autoChanged_ = false;
+  uint64_t nextAutoSyncUs_ = 0;
   uint64_t nextAcksUs_ = 0;
   uint32_t peerRestarts_ = 0;
   uint32_t rejected_ = 0;

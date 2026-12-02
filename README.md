@@ -113,7 +113,7 @@ The table under **Devices** counts over the **Last hour**, the **Last 24 hours**
 
 ### Advice
 
-**Overview** lists advice from fixed rules, run on the node itself on what it counts. Each item shows the numbers it rests on. Advice that rests on a rate waits for 30 frames of a valve, so a quiet hour gives none rather than a wrong one. The node never changes a setting by itself: an advice with a button asks first, and needs the admin token.
+**Overview** lists advice from fixed rules, run on the node itself on what it counts. Each item shows the numbers it rests on. Advice that rests on a rate waits for 30 frames of a valve, so a quiet hour gives none rather than a wrong one. The node changes no setting by itself unless you turn on [auto proxy](#auto-proxy): an advice with a button asks first, and needs the admin token.
 
 | Advice | When |
 |---|---|
@@ -132,6 +132,23 @@ When the node leaves monitor mode it keeps each valve's counts of that day windo
 
 Only proxy valves the bridge cannot hear. If the bridge hears one too, its ACK and the proxy's ACK collide. The proxy serves at most 16 valves, though the duty cycle below will usually limit it first. The survey only runs in monitor mode.
 
+### Auto proxy
+
+With **Auto proxy** on, under **Overview**, the node keeps the list of proxied valves itself, from the same rules as the advice. It is off until you turn it on. It never switches the mode: transmitting stays your decision, with **Switch to proxy**.
+
+- **It adds** a valve when *Proxy it to the valve* or *Proxy it to the bridge* holds at three checks in a row, ten minutes apart, over at least two hours of counts, and only in that one direction. Not while 70% or more of the duty-cycle budget is used, and not beyond 16 valves. Never the bridge.
+- **It removes** a valve it added:
+  - when *The proxy is not needed* holds at three checks in a row. It then leaves the valve off until you set it to **Auto** again;
+  - when, in monitor mode, the valve answers 90% or more again in the directions it was proxied, at least six hours after it was added;
+  - when 90% or more of the duty-cycle budget is used at three checks in a row: the valve it added that took the most airtime.
+
+  After the last two, the valve stays off for 24 hours.
+- **It is slow on purpose.** The list changes at most once in 30 minutes, and the gap between 80% to add and 90% to remove keeps a valve from going on and off.
+
+With auto proxy on, the **Proxy** list of each valve under **Devices** offers **Auto**, **Never**, and **Always** in a direction. Your choice always wins: auto never adds a valve set to **Never**, and never removes one set to **Always**. A valve you put on the list yourself counts as **Always**, and so does every valve on it before auto proxy existed; set it to **Auto** to hand it over. A valve that auto put on the list shows *auto*. **Overview** lists the last 8 changes with the numbers each rests on; that list is gone after a restart. Turning auto proxy off keeps the list as it is.
+
+The setting and the choices survive a restart. In a pair they go to the other node, and only the valve node decides, as only it can tell whether the proxy helps. While the nodes have no roles, or the link between them is down, neither decides. Through the API: `POST /api/auto` with `{"enabled": true}`, and `POST /api/proxy` with `{"device": "...", "control": "auto"}` or `"never"`.
+
 ## Two nodes
 
 One radio cannot send and receive at once, so one node is deaf during its own transmissions. Two nodes split the work, and each has its own duty-cycle budget.
@@ -144,7 +161,7 @@ One radio cannot send and receive at once, so one node is deaf during its own tr
 
 Flash both boards and give them **the same admin token, on the same Wi-Fi network**. They find each other, and the node that hears the bridge best becomes the bridge node. A node that does not hear the bridge at all becomes the valve node, and learns the address of the bridge from its partner. **Pair & radio** shows what they decided, and the header links to the other node's dashboard. Roles do not change while proxying.
 
-Set the valves to proxy on either node, and the list goes to the other one. **Switch to proxy** on either node starts both, and **Switch to monitor** stops both.
+Set the valves to proxy on either node, and the list goes to the other one. So do the settings of [auto proxy](#auto-proxy), which only the valve node runs. **Switch to proxy** on either node starts both, and **Switch to monitor** stops both.
 
 A valve can be proxied **Both ways**, **To the valve only** or **To the bridge only**. **To the valve only** sends just the bridge's frames through the pair, and the valve's own frames go to the bridge directly. That saves airtime, and the two ACKs to the valve no longer collide. Use it for a valve whose **Uplink ACK** is good. **To the bridge only** is the reverse, for a valve that hears the bridge well but is not heard by it. Check that in monitor mode first: a good **Downlink ACK** with a poor **Uplink ACK**.
 

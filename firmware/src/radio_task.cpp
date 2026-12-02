@@ -9,6 +9,7 @@
 #include <cstring>
 #include <new>
 
+#include "auto_proxy.h"
 #include "board.h"
 #include "build_info.h"
 #include "cc1101.h"
@@ -40,6 +41,8 @@ tadogado::RxAssembler assembler(chip);
 tadogado::LinkMonitor monitor;
 tadogado::Survey survey;
 tadogado::NameTable names;
+tadogado::AutoProxy autoProxy;
+bool autoChanged = false;
 TaskHandle_t task;
 
 // Connects the engine to the chip. The lock is free during a transmission, so the
@@ -196,6 +199,20 @@ void servicePair(uint64_t nowUs) {
   }
 }
 
+// Auto proxy evaluates every ten minutes, between jobs: computing the advice takes a few
+// hundred microseconds. It only changes the list, which the other node then gets.
+void serviceAuto(uint64_t nowUs) {
+  if (!engine.idle()) {
+    return;
+  }
+  tadogado::AutoDecision decision;
+  if (autoProxy.evaluate(monitor, &engine, pair.decidesAuto(nowUs), nowUs, decision)) {
+    pair.syncProxied();
+    pair.syncAuto();
+    autoChanged = true;
+  }
+}
+
 void serviceRequests(uint64_t nowUs) {
   // A retune or calibration flushes the FIFO and takes milliseconds, so it waits until
   // no ACK is due and no job is under way. The request stays pending until then.
@@ -262,6 +279,7 @@ void radioLoop(void*) {
     serviceRequests(now);
     serviceSurvey(now);
     servicePair(now);
+    serviceAuto(now);
     while (assembler.poll(esp_timer_get_time(), frame)) {
       if (survey.running()) {
         survey.onFrame(frame.crcOk, chip.frequencyError());
@@ -313,8 +331,12 @@ void start(const Config& config) {
       names.set(entry.prefix, entry.name);
     }
   }
+  if (config.autoStateLength > 0 && !autoProxy.load(config.autoState, config.autoStateLength, 0)) {
+    Serial.println("The settings of auto proxy were unreadable: it is off.");
+  }
   engine.setPeer(&pair);
   pair.setNames(&names);
+  pair.setAutoProxy(&autoProxy);
   // Pulled down, so a missing chip cannot leave the pins floating into an interrupt storm.
   pinMode(board::kPinGdo0, INPUT_PULLDOWN);
   pinMode(board::kPinGdo2, INPUT_PULLDOWN);
@@ -343,6 +365,7 @@ bool writeStatus(char* out, size_t capacity, bool readOnly) {
   static tadogado::LinkMonitor monitorCopy;
   static tadogado::Survey surveyCopy;
   static tadogado::NameTable namesCopy;
+  static tadogado::AutoProxy autoCopy;
   alignas(tadogado::ProxyEngine) static uint8_t engineStorage[sizeof(tadogado::ProxyEngine)];
   tadogado::PairStatus pairCopy;
   tadogado::StatusInput input = {};
@@ -351,6 +374,8 @@ bool writeStatus(char* out, size_t capacity, bool readOnly) {
   monitorCopy = monitor;
   surveyCopy = survey;
   namesCopy = names;
+  autoCopy = autoProxy;
+  input.autoDeciding = pair.decidesAuto(esp_timer_get_time());
   // The copy keeps references to the port and monitor of the original, but the JSON
   // reads only its own fields through const getters.
   const tadogado::ProxyEngine* engineCopy = new (engineStorage) tadogado::ProxyEngine(engine);
@@ -364,6 +389,7 @@ bool writeStatus(char* out, size_t capacity, bool readOnly) {
   input.survey = &surveyCopy;
   input.names = &namesCopy;
   input.pair = &pairCopy;  // writePair shows null when pairing is off.
+  input.autoProxy = &autoCopy;
   input.firmware = firmwareVersion();
   input.variant = kVariant;
   input.unconfirmed = update::unconfirmed();
@@ -414,12 +440,52 @@ bool requestSurvey() {
 
 bool setProxied(const uint8_t* prefix, bool enabled, tadogado::ProxyDirection direction) {
   xSemaphoreTake(lock, portMAX_DELAY);
-  const bool ok = monitor.setProxied(prefix, enabled, direction);
+  bool ok = true;
+  if (enabled) {
+    ok = autoProxy.setControl(monitor, prefix, tadogado::ProxyControl::Always, direction);
+  } else {
+    monitor.setProxied(prefix, false);
+    autoProxy.setControl(monitor, prefix, tadogado::ProxyControl::Auto);
+  }
   if (ok) {
     pair.syncProxied();
+    pair.syncAuto();
   }
   xSemaphoreGive(lock);
   return ok;
+}
+
+bool setProxyControl(const uint8_t* prefix, tadogado::ProxyControl control) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const bool ok = autoProxy.setControl(monitor, prefix, control);
+  if (ok) {
+    pair.syncProxied();
+    pair.syncAuto();
+  }
+  xSemaphoreGive(lock);
+  return ok;
+}
+
+void setAutoProxy(bool enabled) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  autoProxy.setEnabled(enabled);
+  pair.syncAuto();
+  xSemaphoreGive(lock);
+}
+
+size_t autoProxyState(uint8_t* out) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const size_t length = autoProxy.save(out);
+  xSemaphoreGive(lock);
+  return length;
+}
+
+bool takeAutoChanged() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  const bool changed = pair.takeAutoChanged() || autoChanged;
+  autoChanged = false;
+  xSemaphoreGive(lock);
+  return changed;
 }
 
 bool takeProxiedChanged() {
