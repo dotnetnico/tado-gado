@@ -87,7 +87,7 @@ esptool.py --chip esp32s3 erase_region 0xe000 0x2000
 
    The setup network is open and has no password, so a nearby person could join it too. It only appears while no Wi-Fi is saved: once the board is set up it never opens again, even when your router is down, so nobody can use it later to change the token. To change the Wi-Fi or the token, press RESET and let go, then within 15 seconds press BOOT, hold it for about 5 seconds and let go. That erases all settings and opens the setup network once more. Do not hold BOOT while you press RESET or plug in the board: it then waits for a flash instead of starting.
 2. **Open the dashboard** at `http://tado-gado-xxxx.local/`, where `xxxx` is the end of the MAC address, at the IP address that your router or the serial port shows, or at `tado-gado-xxxx` with your router's own domain, such as `tado-gado-xxxx.lan`. The board answers to no other names, which keeps web pages from reaching it through DNS rebinding.
-   The dashboard has five tabs: **Overview** with advice, **Devices**, **Pair & radio**, **Live frames** and **Settings**. Enter the admin token once at the top; every tab can then change settings.
+   The dashboard has five tabs: **Overview** with advice, **Devices**, **Pair & radio**, **Live frames** and **Settings**. Enter the admin token once at the top; every tab can then change settings. The dashboard asks before it changes a proxy or the radio, and before it switches to proxy mode. The pill next to the name says whether the node transmits: **monitor**, **proxy**, or **proxy, waiting** while it does not proxy yet. When the node stops answering, the page says for how long, greys out the last numbers it got, and offers no buttons until the node answers again.
 3. **Check the radio.** **Pair & radio → Radio** must show a CC1101 version. If it says no CC1101 was found, check the wiring.
 4. **Find the channel.** Place the board near the bridge, enter your admin token, and start **Run survey**. Change a temperature in the Tado app while it runs. It takes 5 minutes. Then press **Apply best**.
 5. **Prove that it hears Tado.** **Verified ACKs** must rise above 0. Those frames carry a checksum that noise cannot produce, so this proves the radio settings fit your system. This matters most on V3, which nobody has tested. If it stays at 0, stop here.
@@ -100,7 +100,7 @@ For a valve the bridge cannot hear, **Uplink ACK** only means something when the
 
 ## Reading the measurements
 
-The table under **Devices** counts over the **Last hour**, the **Last 24 hours**, or **Since start**. The hour and the day start again when the node switches between monitor and proxy, so they never mix the two. The line above the table says what the counts cover.
+The table under **Devices** counts over the **Last hour**, the **Last 24 hours**, or **Since start**. The hour and the day start again when the node switches between monitor and proxy, so they never mix the two. The line above the table says what the counts cover. The device column stays in view when the table scrolls sideways on a phone, with the proxy right next to it, and **What the columns mean** under the table explains each column. Only values that need a look are coloured: amber, or red when they are bad.
 
 - **Uplink ACK:** the share of a valve's frames that the bridge answered. Low means the bridge does not hear the valve.
 - **Downlink ACK:** the share of the bridge's frames that the valve answered. Below it, the same split by the wake-up train in front of the frame. A **short** train means the bridge knew when the valve listens; a **long** one means it did not. Misses after short trains point to timing, which the proxy can help with. Misses after long trains as well point to reception at the valve.
@@ -113,7 +113,7 @@ The table under **Devices** counts over the **Last hour**, the **Last 24 hours**
 
 ### Advice
 
-**Overview** lists advice from fixed rules, run on the node itself on what it counts. Each item shows the numbers it rests on. Advice that rests on a rate waits for 30 frames of a valve, so a quiet hour gives none rather than a wrong one. The node never changes a setting by itself: an advice with a button asks first, and needs the admin token.
+**Overview** lists advice from fixed rules, run on the node itself on what it counts. Each item shows the numbers it rests on. Advice that rests on a rate waits for 30 frames of a valve, so a quiet hour gives none rather than a wrong one. The node never changes a setting by itself: an advice with a button asks first, and needs the admin token. The most urgent advice comes first, and advice of one kind for several valves shares one card. Next to it, **Checks** lists what the node verified: a cross marks a check that fails, a dash one it cannot judge yet.
 
 | Advice | When |
 |---|---|
@@ -183,7 +183,7 @@ Moving the bridge may solve the problem for less. It needs only USB power and Et
 | `firmware/lib/tado_gado_core/` | Hardware-independent core, tested on the build machine |
 | `firmware/test/test_core/` | Unit tests of the core |
 | `firmware/test/test_sim/` | The proxy engine in a simulated Tado network |
-| `firmware/web/dashboard.html` | The dashboard, embedded in the firmware at build time |
+| `firmware/web/dashboard.html` | The dashboard, embedded in the firmware at build time without its indentation and comment lines |
 | `docs/` | How the proxy works |
 | `VERSION` | The version of the firmware and of a release |
 
