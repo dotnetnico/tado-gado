@@ -281,7 +281,8 @@ esp_err_t handleSetProxy(httpd_req_t* request, const char* json) {
     return replyText(request, "400 Bad Request", "direction is \"both\", \"downlink\" or \"uplink\"");
   }
   if (!radio::setProxied(prefix, enabled, proxyDirection)) {
-    return replyText(request, "409 Conflict", "the proxy serves at most 16 devices");
+    return replyText(request, "409 Conflict",
+                     "the proxy serves at most 16 devices, and auto proxy keeps choices for at most 28");
   }
   saveProxiedAndAuto();
   return replyJson(request, "{\"saved\":true}");

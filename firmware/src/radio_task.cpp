@@ -441,13 +441,9 @@ bool requestSurvey() {
 
 bool setProxied(const uint8_t* prefix, bool enabled, tadogado::ProxyDirection direction) {
   xSemaphoreTake(lock, portMAX_DELAY);
-  bool ok = true;
-  if (enabled) {
-    ok = autoProxy.setControl(monitor, prefix, tadogado::ProxyControl::Always, direction);
-  } else {
-    monitor.setProxied(prefix, false);
-    autoProxy.setControl(monitor, prefix, tadogado::ProxyControl::Auto);
-  }
+  const uint64_t now = esp_timer_get_time();
+  const bool ok = enabled ? autoProxy.setControl(monitor, prefix, tadogado::ProxyControl::Always, direction, now)
+                          : autoProxy.takeOff(monitor, prefix, now);
   if (ok) {
     pair.syncProxied();
     pair.syncAuto();
@@ -458,7 +454,7 @@ bool setProxied(const uint8_t* prefix, bool enabled, tadogado::ProxyDirection di
 
 bool setProxyControl(const uint8_t* prefix, tadogado::ProxyControl control) {
   xSemaphoreTake(lock, portMAX_DELAY);
-  const bool ok = autoProxy.setControl(monitor, prefix, control);
+  const bool ok = autoProxy.setControl(monitor, prefix, control, tadogado::ProxyDirection::Both, esp_timer_get_time());
   if (ok) {
     pair.syncProxied();
     pair.syncAuto();

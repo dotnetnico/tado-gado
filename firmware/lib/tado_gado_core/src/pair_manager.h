@@ -170,6 +170,7 @@ class PairManager : public PeerSink {
   AutoProxy* autoProxy_ = nullptr;
   bool autoChanged_ = false;
   uint64_t nextAutoSyncUs_ = 0;
+  bool autoDeciding_ = false;  // decidesAuto() at the latest tick, for what syncAuto sends.
   uint64_t nextAcksUs_ = 0;
   uint32_t peerRestarts_ = 0;
   uint32_t rejected_ = 0;

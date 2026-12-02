@@ -47,8 +47,12 @@ constexpr float kAutoRecoveredRate = 0.9f;
 // Room for every proxied device and a dozen more choices, in one signed pair datagram.
 constexpr size_t kAutoEntries = 28;
 constexpr size_t kAutoLogSize = 8;
-// enabled, its stamp (2), count, then per device: prefix, flags and stamp (2). In flash
-// and to the other node.
+// A choice the user took back keeps its stamp this long, so the other node hears of it,
+// and then makes way when the table is full.
+constexpr uint64_t kAutoStampKeepUs = 600ULL * 1000000ULL;
+// enabled (and, to the other node, kAutoSenderDecides), its stamp (2), count, then per
+// device: prefix, flags and stamp (2). In flash and to the other node.
+constexpr uint8_t kAutoSenderDecides = 2;
 constexpr size_t kAutoHeaderLen = 4;
 constexpr size_t kAutoEntryLen = kPrefixLen + 3;
 constexpr size_t kAutoStateMax = kAutoHeaderLen + kAutoEntries * kAutoEntryLen;
@@ -92,7 +96,10 @@ class AutoProxy {
   // off, Always puts it on in `direction`, and Auto keeps it as it is, now auto's.
   // Returns false, and changes nothing, if the list or this table is full.
   bool setControl(LinkMonitor& monitor, const uint8_t* prefix, ProxyControl control,
-                  ProxyDirection direction = ProxyDirection::Both);
+                  ProxyDirection direction = ProxyDirection::Both, uint64_t nowUs = 0);
+  // The user takes the device off the list, and leaves it to auto. Returns false, and
+  // changes nothing, if this table is full.
+  bool takeOff(LinkMonitor& monitor, const uint8_t* prefix, uint64_t nowUs = 0);
 
   // One evaluation, if one is due. `deciding` is false where another node decides, or
   // while it is not known which one does. Returns true if the list in `monitor` changed,
@@ -116,10 +123,11 @@ class AutoProxy {
   // Replaces the setting and the choices, from flash. Returns false, and changes
   // nothing, if the data is malformed.
   bool load(const uint8_t* data, size_t length, uint64_t nowUs);
-  // Takes in the table of the other node: a newer choice of the user, and, unless this
-  // node decides (`deciding`), what auto decided there. Returns false, and changes
-  // nothing, if the data is malformed; `changed` says whether anything was taken.
-  bool merge(const uint8_t* data, size_t length, bool deciding, bool& changed);
+  // Takes in the table of the other node: a newer choice of the user, and, at the same
+  // choice, what auto decided there if `theirsWinTies`. Both nodes must agree on which
+  // one that is. Returns false, and changes nothing, if the data is malformed; `changed`
+  // says whether anything was taken.
+  bool merge(const uint8_t* data, size_t length, bool theirsWinTies, uint64_t nowUs, bool& changed);
 
  private:
   enum class Verdict : uint8_t { None, AddToValve, AddToBridge, Unneeded, Recovered };
@@ -130,13 +138,15 @@ class AutoProxy {
     uint8_t flags;
     Verdict pending;
     uint8_t streak;
-    uint16_t stamp;  // Of the user's latest choice for the device; 0 for none.
+    uint16_t stamp;     // Of the user's latest choice for the device; 0 for none.
+    uint32_t stampedS;  // When it got that stamp, in seconds.
     uint64_t changedUs;
   };
 
   Entry* find(const uint8_t* prefix);
   const Entry* find(const uint8_t* prefix) const;
-  Entry* entryFor(const uint8_t* prefix);
+  Entry* entryFor(const uint8_t* prefix, uint64_t nowUs);
+  void stampEntry(Entry& entry, uint64_t nowUs);
   void forget();
   uint16_t nextStamp();
   void seeStamp(uint16_t stamp);

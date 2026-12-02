@@ -2994,7 +2994,7 @@ void test_auto_proxy_settings_survive_a_restart() {
   TEST_ASSERT_FALSE(fresh.load(state, 1, 0));
   uint8_t bad[kAutoStateMax];
   std::memcpy(bad, state, length);
-  bad[0] = 2;
+  bad[0] = 4;  // A bit this version does not know.
   TEST_ASSERT_FALSE(fresh.load(bad, length, 0));
   const size_t firstFlags = kAutoHeaderLen + kPrefixLen;
   for (const uint8_t flags : {0x80, 0x03, 0x30}) {  // Unknown, two choices, unknown direction.
@@ -3006,7 +3006,7 @@ void test_auto_proxy_settings_survive_a_restart() {
   bad[3] = kAutoEntries + 1;
   TEST_ASSERT_FALSE(fresh.load(bad, kAutoHeaderLen + (kAutoEntries + 1) * kAutoEntryLen, 0));
   bool changed = true;
-  TEST_ASSERT_FALSE(fresh.merge(bad, length, true, changed));
+  TEST_ASSERT_FALSE(fresh.merge(bad, length, true, 0, changed));
   TEST_ASSERT_FALSE(changed);
   TEST_ASSERT_FALSE(fresh.enabled());
   TEST_ASSERT_FALSE(fresh.autoAdded(kFar));
@@ -3095,7 +3095,7 @@ void test_a_lost_choice_on_the_bridge_node_is_not_undone() {
   // On the bridge node the user wants kOther always and kFar never; the datagrams are lost.
   autoA.setControl(a.monitor, kOther, ProxyControl::Always, ProxyDirection::ToValve);
   autoA.setControl(a.monitor, kFar, ProxyControl::Never);
-  // The valve node's repeat arrives, and then the bridge node's.
+  // Then each node's repeat reaches the other; the valve node's is older.
   advance(a, b, 61000000);
   for (Node* node : {&a, &b}) {
     TEST_ASSERT_TRUE(node->monitor.isProxied(kOther));
@@ -3115,12 +3115,15 @@ void test_stale_settings_of_the_bridge_node_keep_the_valve_nodes_decisions() {
   b.pair.setAutoProxy(&autoB);
   pairUp(a, b);
   TEST_ASSERT_TRUE(b.pair.decidesAuto(b.port.clock));
-  autoB.setEnabled(true);
-  b.monitor.setProxied(kFar, true, ProxyDirection::ToValve);
-  autoB.setControl(b.monitor, kFar, ProxyControl::Auto);
+  // The valve node added kFar itself: no choice of the user, so no stamp.
+  const uint8_t added[] = {1, 0, 0, 1, 0xA0, 0, 0, 0, 2, 0x11, 0, 0};
+  TEST_ASSERT_TRUE(autoB.load(added, sizeof(added), b.port.clock));
+  autoB.reconcile(b.monitor);
+  b.pair.syncProxied();
   b.pair.syncAuto();
   advance(a, b, 1000000);
   TEST_ASSERT_TRUE(autoA.autoAdded(kFar));
+  TEST_ASSERT_TRUE(a.monitor.isProxied(kFar));
   // The valve node takes kFar off for the budget; the news is lost.
   const uint64_t start = b.port.clock;
   b.engine.duty().record(DutyCycleLimiter::kBudgetUs * 19 / 20, start);
@@ -3131,8 +3134,8 @@ void test_stale_settings_of_the_bridge_node_keep_the_valve_nodes_decisions() {
   TEST_ASSERT_TRUE(decision.reason == AutoReason::DutyHigh);
   // The user changes another device on the bridge node, which still has kFar on its list.
   autoA.setControl(a.monitor, kOther, ProxyControl::Never);
-  a.pair.syncAuto();
   a.pair.syncProxied();
+  a.pair.syncAuto();
   advance(a, b, 1000000);
   TEST_ASSERT_FALSE(b.monitor.isProxied(kFar));
   TEST_ASSERT_FALSE(autoB.autoAdded(kFar));
@@ -3160,6 +3163,58 @@ void test_auto_proxy_removes_nothing_that_spent_nothing() {
   AutoDecision decision = {};
   TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, start, 5, decision, &engine));
   TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+}
+
+void test_a_choice_the_user_took_back_makes_way_after_a_while() {
+  LinkMonitor monitor;
+  AutoProxy autoProxy;
+  for (size_t i = 0; i < kAutoEntries; i++) {
+    const uint8_t prefix[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(i)};
+    TEST_ASSERT_TRUE(autoProxy.setControl(monitor, prefix, ProxyControl::Never, ProxyDirection::Both, kMinute));
+    TEST_ASSERT_TRUE(autoProxy.takeOff(monitor, prefix, kMinute));  // Back to auto, with a stamp.
+  }
+  // The other node may not have heard of these yet.
+  TEST_ASSERT_FALSE(autoProxy.setControl(monitor, kFar, ProxyControl::Never, ProxyDirection::Both, 5 * kMinute));
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Never, ProxyDirection::Both,
+                                        kMinute + kAutoStampKeepUs));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Never);
+}
+
+void test_reconcile_makes_room_on_a_full_list_first() {
+  LinkMonitor monitor;
+  AutoProxy autoProxy;
+  for (size_t i = 0; i < kMaxProxied; i++) {
+    const uint8_t prefix[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(i)};
+    TEST_ASSERT_TRUE(autoProxy.setControl(monitor, prefix, ProxyControl::Always));
+  }
+  const uint8_t last[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(kMaxProxied - 1)};
+  TEST_ASSERT_TRUE(autoProxy.takeOff(monitor, last));
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Always));
+  // A stale list from the other node: full, with `last` and without kFar.
+  monitor.setProxied(kFar, false);
+  monitor.setProxied(last, true);
+  TEST_ASSERT_EQUAL_size_t(kMaxProxied, monitor.proxiedCount());
+  TEST_ASSERT_TRUE(autoProxy.reconcile(monitor));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+  TEST_ASSERT_FALSE(monitor.isProxied(last));
+}
+
+void test_two_nodes_without_roles_agree_on_what_auto_decided() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  advance(a, b, 5000000);  // Neither hears the bridge: no roles, and neither decides.
+  TEST_ASSERT_FALSE(a.pair.rolesDecided());
+  const uint8_t added[] = {1, 0, 0, 1, 0xA0, 0, 0, 0, 2, 0x11, 0, 0};
+  TEST_ASSERT_TRUE(autoA.load(added, sizeof(added), a.port.clock));
+  for (int round = 0; round < 3; round++) {
+    advance(a, b, 61000000);
+    TEST_ASSERT_TRUE(autoA.autoAdded(kFar));  // The lower id settles it, and it does not swap.
+    TEST_ASSERT_TRUE(autoB.autoAdded(kFar));
+  }
 }
 
 void test_bad_auto_settings_from_the_other_node_are_refused() {
@@ -3391,6 +3446,9 @@ int main() {
   RUN_TEST(test_a_lost_choice_on_the_bridge_node_is_not_undone);
   RUN_TEST(test_stale_settings_of_the_bridge_node_keep_the_valve_nodes_decisions);
   RUN_TEST(test_auto_proxy_removes_nothing_that_spent_nothing);
+  RUN_TEST(test_a_choice_the_user_took_back_makes_way_after_a_while);
+  RUN_TEST(test_reconcile_makes_room_on_a_full_list_first);
+  RUN_TEST(test_two_nodes_without_roles_agree_on_what_auto_decided);
   RUN_TEST(test_status_shows_auto_proxy);
   return UNITY_END();
 }

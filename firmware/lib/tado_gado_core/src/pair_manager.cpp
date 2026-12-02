@@ -165,6 +165,9 @@ void PairManager::syncAuto() {
   }
   uint8_t payload[kAutoStateMax];
   const size_t length = autoProxy_->save(payload);
+  if (autoDeciding_) {
+    payload[0] |= kAutoSenderDecides;
+  }
   send(PairType::Auto, payload, length, false);
 }
 
@@ -440,10 +443,13 @@ void PairManager::onAuto(const uint8_t* payload, size_t length, uint64_t nowUs) 
   if (autoProxy_ == nullptr) {
     return;
   }
-  // Without roles, the node that elects them settles what auto decided.
-  const bool deciding = decidesAuto(nowUs) || (!hasAssignment_ && isDecider());
+  // At the same choice, what auto decided comes from the node that runs it. Should both
+  // nodes, or neither, think they do, the one with the lower id settles it: a rule both
+  // work out the same way, so the two cannot keep swapping.
+  const bool theyDecide = length > 0 && (payload[0] & kAutoSenderDecides) != 0;
+  const bool theirsWinTies = theyDecide != decidesAuto(nowUs) ? theyDecide : !isDecider();
   bool changed = false;
-  if (!autoProxy_->merge(payload, length, deciding, changed)) {
+  if (!autoProxy_->merge(payload, length, theirsWinTies, nowUs, changed)) {
     rejected_++;
     return;
   }
@@ -566,6 +572,7 @@ void PairManager::tick(uint64_t nowUs) {
   }
   elect(nowUs);
   updateRole(nowUs);
+  autoDeciding_ = decidesAuto(nowUs);
   if (autoProxy_ != nullptr && peerAlive(nowUs) && nowUs >= nextAutoSyncUs_) {
     nextAutoSyncUs_ = nowUs + kAutoSyncIntervalUs;
     syncAuto();
