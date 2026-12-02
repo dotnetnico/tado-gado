@@ -441,6 +441,10 @@ function renderAuto(s, canControl) {
     : a.deciding ? 'On. It looks every 10 minutes, and changes the list at most once in 30 minutes.'
     : s.role === 'bridge' && s.pair && s.pair.peer_alive ? 'On. The valve node of the pair decides.'
     : 'On, waiting for the other node: only the valve node of a pair decides.';
+  // Auto only keeps the list; outside the band the proxy cannot start at all.
+  if (a.enabled && s.radio && s.radio.transmit_allowed === false) {
+    $('autoState').textContent += ' The radio is outside 868.0-868.6 MHz, so proxy mode stays off: the list waits.';
+  }
   $('autoLog').innerHTML = a.log.length ? a.log.map(autoEntry).join('') : '<li class="muted">No changes yet.</li>';
 }
 

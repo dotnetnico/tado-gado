@@ -3277,6 +3277,30 @@ void test_two_nodes_without_roles_agree_on_what_auto_decided() {
   }
 }
 
+// Outside the band the proxy may not send. Auto only keeps the list: it never starts the
+// proxy, there or anywhere, and the node stays silent.
+void test_auto_proxy_never_starts_the_proxy_outside_the_band() {
+  Node node(1, 100);
+  AutoProxy autoProxy;
+  node.pair.setAutoProxy(&autoProxy);
+  node.pair.setTransmitAllowed(false, node.port.clock);
+  farMissesTheBridge(node.monitor);
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t added = evaluateUntilChange(autoProxy, node.monitor, 2 * kHour + kMinute, 3, decision, &node.engine);
+  TEST_ASSERT_NOT_EQUAL(0, added);
+  TEST_ASSERT_TRUE(node.monitor.isProxied(kFar));
+  for (int i = 0; i < 100; i++) {
+    node.port.clock += 100000;
+    node.pair.tick(node.port.clock);
+    node.engine.tick();
+  }
+  TEST_ASSERT_FALSE(node.pair.wanted());
+  TEST_ASSERT_FALSE(node.engine.proxyMode());
+  TEST_ASSERT_FALSE(node.pair.requestProxy(true, node.port.clock));  // Nor can the user.
+  TEST_ASSERT_EQUAL_size_t(0, node.port.sent.size());
+}
+
 void test_bad_auto_settings_from_the_other_node_are_refused() {
   Node a(1, 100);
   Node b(2, 200);
@@ -3513,6 +3537,7 @@ int main() {
   RUN_TEST(test_a_choice_the_user_took_back_makes_way_after_a_while);
   RUN_TEST(test_reconcile_makes_room_on_a_full_list_first);
   RUN_TEST(test_two_nodes_without_roles_agree_on_what_auto_decided);
+  RUN_TEST(test_auto_proxy_never_starts_the_proxy_outside_the_band);
   RUN_TEST(test_status_shows_auto_proxy);
   return UNITY_END();
 }
