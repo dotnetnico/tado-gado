@@ -359,7 +359,9 @@ function proxySelect(d, canControl) {
   const option = (v, label) => `<option value="${v}" ${v === value ? 'selected' : ''}>${label}</option>`;
   const way = v => managed ? `Always, ${DIRECTION[v].toLowerCase()}` : DIRECTION[v];
   const auto = d.proxied ? `Auto: ${DIRECTION[direction].toLowerCase()}` : d.auto_rejected ? 'Auto: off, it did not help' : 'Auto: off';
-  const first = managed ? option('auto', auto) + option('never', 'Never') : option('off', 'Off');
+  // A device auto found it could not help stays off until it is handed back.
+  const retry = d.auto_rejected && !d.proxied ? option('retry', 'Auto: try again') : '';
+  const first = managed ? option('auto', auto) + retry + option('never', 'Never') : option('off', 'Off');
   const tag = d.proxied && d.proxy_control === 'auto' ? '<span class="tag" title="Auto proxy put it on the list">auto</span>' : '';
   return `<select data-device="${escapeHtml(d.device)}" class="${d.proxied ? 'on' : ''}" ${canControl ? '' : 'disabled'}
       aria-label="Proxy for ${escapeHtml(d.name || d.device)}">
@@ -819,7 +821,7 @@ async function post(path, body) {
 }
 
 function setProxy(device, value) {
-  if (value === 'auto' || value === 'never') post('/api/proxy', {device, control: value});
+  if (value === 'auto' || value === 'retry' || value === 'never') post('/api/proxy', {device, control: value === 'never' ? 'never' : 'auto'});
   else post('/api/proxy', {device, enabled: value !== 'off', direction: value === 'off' ? 'both' : value});
 }
 

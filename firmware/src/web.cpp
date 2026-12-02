@@ -257,7 +257,7 @@ esp_err_t handleSetProxy(httpd_req_t* request, const char* json) {
     }
     const bool never = strcmp(control, "never") == 0;
     if (!radio::setProxyControl(prefix, never ? tadogado::ProxyControl::Never : tadogado::ProxyControl::Auto)) {
-      return replyText(request, "409 Conflict", "auto proxy keeps choices for at most 32 devices");
+      return replyText(request, "409 Conflict", "auto proxy keeps choices for at most 28 devices");
     }
     saveProxiedAndAuto();
     return replyJson(request, "{\"saved\":true}");

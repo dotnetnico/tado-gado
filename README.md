@@ -147,7 +147,7 @@ With **Auto proxy** on, under **Overview**, the node keeps the list of proxied v
 
 With auto proxy on, the **Proxy** list of each valve under **Devices** offers **Auto**, **Never**, and **Always** in a direction. Your choice always wins: auto never adds a valve set to **Never**, and never removes one set to **Always**. A valve you put on the list yourself counts as **Always**, and so does every valve on it before auto proxy existed; set it to **Auto** to hand it over. A valve that auto put on the list shows *auto*. **Overview** lists the last 8 changes with the numbers each rests on; that list is gone after a restart. Turning auto proxy off keeps the list as it is.
 
-The setting and the choices survive a restart. In a pair they go to the other node, and only the valve node decides, as only it can tell whether the proxy helps. While the nodes have no roles, or the link between them is down, neither decides. Through the API: `POST /api/auto` with `{"enabled": true}`, and `POST /api/proxy` with `{"device": "...", "control": "auto"}` or `"never"`.
+The setting and the choices survive a restart, for up to 28 valves. In a pair they go to the other node, and both nodes repeat them every minute: the choice you made last wins on both, and the list of proxied valves follows. Only the valve node decides, as only it can tell whether the proxy helps. While the link between the nodes is down, neither decides. A node that restarts while the other one is out of reach decides on its own until they meet again. Through the API: `POST /api/auto` with `{"enabled": true}`, and `POST /api/proxy` with `{"device": "...", "control": "auto"}` or `"never"`.
 
 ## Two nodes
 

@@ -76,14 +76,18 @@ class PairManager : public PeerSink {
   bool takeProxiedChanged();
 
   // The settings of auto proxy to share. A node sends them when the user changes them
-  // and after auto changed the list; the valve node also repeats them, with the list,
-  // so a lost datagram heals. The latest to arrive replaces the other node's.
+  // and after auto changed the list, and both repeat them every minute, so a lost
+  // datagram heals. The other node merges them (AutoProxy::merge), and the list of
+  // proxied devices follows the settings on both.
   void setAutoProxy(AutoProxy* autoProxy) { autoProxy_ = autoProxy; }
   void syncAuto();
-  // True once after the peer replaced the settings, so they can be saved.
+  // True once after the peer changed the settings, so they can be saved.
   bool takeAutoChanged();
-  // True if this node runs auto proxy: on its own, or as the valve node of a pair whose
-  // peer is alive. A node that had a peer and lost it waits, as does one without roles.
+  // True if this node runs auto proxy: as the valve node of a pair whose peer is alive,
+  // or on its own. A node that lost its peer waits for it. After a restart a node that
+  // has not heard its peer yet cannot know it has one, and decides on its own; auto
+  // first waits for two hours of counts, and the valve node's settings win once the
+  // two meet again.
   bool decidesAuto(uint64_t nowUs) const;
 
   // The names to share. Each node sends its names when it finds the other; a node keeps

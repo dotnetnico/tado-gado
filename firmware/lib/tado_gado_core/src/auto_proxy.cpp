@@ -8,17 +8,32 @@ namespace tadogado {
 
 namespace {
 
-// Kept in flash and sent to the other node.
+// Kept in flash and sent to the other node. At most one of the first four is set.
 constexpr uint8_t kAdded = 1;     // Auto put the device on the list.
 constexpr uint8_t kNever = 2;     // The user wants it off the list.
 constexpr uint8_t kRejected = 4;  // Auto took it off as unneeded, and leaves it off.
-constexpr uint8_t kStored = kAdded | kNever | kRejected;
+constexpr uint8_t kAlways = 8;    // The user wants it on the list.
+constexpr uint8_t kChoices = kAdded | kNever | kRejected | kAlways;
+// The direction of a device that is on the list, a ProxyDirection.
+constexpr int kDirectionShift = 4;
+constexpr uint8_t kDirectionMask = 0x30;
+constexpr uint8_t kStored = kChoices | kDirectionMask;
 // Only in this node's memory: auto took it off, and waits before it adds it again.
-constexpr uint8_t kCooling = 8;
+constexpr uint8_t kCooling = 0x40;
+// What auto decides, rather than the user: the deciding node keeps its own.
+constexpr uint8_t kDecided = kAdded | kRejected;
 
 constexpr float kAutoRemoveAtDuty = 0.9f;
 
 bool samePrefix(const uint8_t* a, const uint8_t* b) { return std::memcmp(a, b, kPrefixLen) == 0; }
+
+uint8_t directionBits(ProxyDirection direction) {
+  return static_cast<uint8_t>(static_cast<uint8_t>(direction) << kDirectionShift);
+}
+
+ProxyDirection directionIn(uint8_t flags) {
+  return static_cast<ProxyDirection>((flags & kDirectionMask) >> kDirectionShift);
+}
 
 const Advice* adviceFor(const Advice* advice, size_t count, AdviceKind kind, const uint8_t* prefix) {
   for (size_t i = 0; i < count; i++) {
@@ -63,9 +78,37 @@ bool servedRate(const LinkTotals& day, ProxyDirection direction, float& rate, ui
   return true;
 }
 
+uint16_t stampAt(const uint8_t* data) { return static_cast<uint16_t>(data[0] | data[1] << 8); }
+
+// The checks load() and merge() share.
+bool wellFormed(const uint8_t* data, size_t length) {
+  if (length < kAutoHeaderLen || data[0] > 1 || data[3] > kAutoEntries ||
+      length != kAutoHeaderLen + data[3] * kAutoEntryLen) {
+    return false;
+  }
+  for (size_t i = 0; i < data[3]; i++) {
+    const uint8_t flags = data[kAutoHeaderLen + i * kAutoEntryLen + kPrefixLen];
+    const uint8_t choice = flags & kChoices;
+    if ((flags & ~kStored) != 0 || (choice & (choice - 1)) != 0 ||
+        ((flags & kDirectionMask) >> kDirectionShift) > kProxyDirectionLast) {
+      return false;  // A flag this version does not know, or two choices at once.
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
+uint16_t AutoProxy::nextStamp() { return ++clock_; }
+
+void AutoProxy::seeStamp(uint16_t stamp) {
+  if (stamp > clock_) {
+    clock_ = stamp;
+  }
+}
+
 void AutoProxy::setEnabled(bool enabled) {
+  enabledStamp_ = nextStamp();
   if (enabled != enabled_) {
     enabled_ = enabled;
     forget();
@@ -103,7 +146,7 @@ AutoProxy::Entry* AutoProxy::entryFor(const uint8_t* prefix) {
       spare = &candidate;
       break;
     }
-    if (spare == nullptr && candidate.flags == 0 && candidate.streak == 0) {
+    if (spare == nullptr && candidate.flags == 0 && candidate.streak == 0 && candidate.stamp == 0) {
       spare = &candidate;
     }
   }
@@ -127,10 +170,17 @@ void AutoProxy::forget() {
 ProxyControl AutoProxy::control(const LinkMonitor& monitor, const uint8_t* prefix) const {
   const Entry* entry = find(prefix);
   const uint8_t flags = entry != nullptr ? entry->flags : 0;
-  if (monitor.isProxied(prefix)) {
-    return (flags & kAdded) != 0 ? ProxyControl::Auto : ProxyControl::Always;
+  if ((flags & kNever) != 0) {
+    return ProxyControl::Never;
   }
-  return (flags & kNever) != 0 ? ProxyControl::Never : ProxyControl::Auto;
+  if ((flags & kAlways) != 0) {
+    return ProxyControl::Always;
+  }
+  if ((flags & kDecided) != 0 || (entry != nullptr && entry->stamp != 0)) {
+    return ProxyControl::Auto;
+  }
+  // On the list from before there was a choice: the user's.
+  return monitor.isProxied(prefix) ? ProxyControl::Always : ProxyControl::Auto;
 }
 
 bool AutoProxy::autoAdded(const uint8_t* prefix) const {
@@ -145,46 +195,53 @@ bool AutoProxy::rejected(const uint8_t* prefix) const {
 
 bool AutoProxy::setControl(LinkMonitor& monitor, const uint8_t* prefix, ProxyControl control,
                            ProxyDirection direction) {
+  const bool listed = monitor.isProxied(prefix);
+  if (control == ProxyControl::Always && !listed && monitor.proxiedCount() >= kMaxProxied) {
+    return false;
+  }
+  Entry* entry = entryFor(prefix);
+  if (entry == nullptr) {
+    return false;
+  }
   switch (control) {
-    case ProxyControl::Always: {
-      if (!monitor.setProxied(prefix, true, direction)) {
-        return false;
-      }
-      Entry* entry = find(prefix);
-      if (entry != nullptr) {
-        entry->flags = 0;
-        entry->pending = Verdict::None;
-        entry->streak = 0;
-      }
-      return true;
-    }
-    case ProxyControl::Never: {
-      Entry* entry = entryFor(prefix);
-      if (entry == nullptr) {
-        return false;
-      }
+    case ProxyControl::Always:
+      monitor.setProxied(prefix, true, direction);
+      entry->flags = kAlways | directionBits(direction);
+      break;
+    case ProxyControl::Never:
       monitor.setProxied(prefix, false);
       entry->flags = kNever;
-      entry->pending = Verdict::None;
-      entry->streak = 0;
-      return true;
+      break;
+    case ProxyControl::Auto:
+      entry->flags = listed ? static_cast<uint8_t>(kAdded | directionBits(directionOf(monitor, prefix))) : 0;
+      break;
+  }
+  entry->stamp = nextStamp();
+  entry->pending = Verdict::None;
+  entry->streak = 0;
+  entry->changedUs = 0;  // The user's doing: nothing for auto to wait for.
+  return true;
+}
+
+bool AutoProxy::reconcile(LinkMonitor& monitor) const {
+  bool changed = false;
+  for (const Entry& entry : entries_) {
+    if (!entry.used) {
+      continue;
     }
-    case ProxyControl::Auto: {
-      const bool listed = monitor.isProxied(prefix);
-      Entry* entry = listed ? entryFor(prefix) : find(prefix);
-      if (listed && entry == nullptr) {
-        return false;
+    const bool listed = monitor.isProxied(entry.prefix);
+    if ((entry.flags & (kAdded | kAlways)) != 0) {
+      const ProxyDirection direction = directionIn(entry.flags);
+      if ((!listed || directionOf(monitor, entry.prefix) != direction) &&
+          monitor.setProxied(entry.prefix, true, direction)) {
+        changed = true;
       }
-      if (entry != nullptr) {
-        entry->flags = listed ? kAdded : 0;
-        entry->pending = Verdict::None;
-        entry->streak = 0;
-        entry->changedUs = 0;  // Handed over by the user: no time to hold it.
-      }
-      return true;
+    } else if (listed) {
+      monitor.setProxied(entry.prefix, false);
+      changed = true;
     }
   }
-  return false;
+  return changed;
 }
 
 bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool deciding, uint64_t nowUs,
@@ -203,7 +260,7 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
       continue;
     }
     if ((entry.flags & kAdded) != 0 && !monitor.isProxied(entry.prefix)) {
-      entry.flags &= static_cast<uint8_t>(~kAdded);  // The user or the other node took it off.
+      entry.flags = 0;  // The list was full when it should have gone back on.
     }
     if ((entry.flags & kCooling) != 0 && nowUs - entry.changedUs >= kAutoCooldownUs) {
       entry.flags &= static_cast<uint8_t>(~kCooling);
@@ -229,6 +286,7 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
   const auto rank = [](Verdict v) {
     return v == Verdict::Unneeded ? 3 : v == Verdict::AddToValve || v == Verdict::AddToBridge ? 2 : 1;
   };
+  bool counted[kAutoEntries] = {};
 
   for (size_t i = 0; i < kMaxDevices; i++) {
     const DeviceLink& link = monitor.devices()[i];
@@ -253,7 +311,7 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
           verdict = Verdict::Recovered;
         }
       }
-    } else if ((flags & (kNever | kRejected | kCooling)) == 0 && fullWindow) {
+    } else if ((flags & (kChoices | kCooling)) == 0 && fullWindow) {
       const Advice* toValve = adviceFor(advice, adviceCount, AdviceKind::ProxyToValve, link.prefix);
       const Advice* toBridge = adviceFor(advice, adviceCount, AdviceKind::ProxyToBridge, link.prefix);
       const Advice* found = toValve != nullptr ? toValve : toBridge;
@@ -265,10 +323,6 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
     }
 
     if (verdict == Verdict::None) {
-      if (entry != nullptr) {
-        entry->pending = Verdict::None;
-        entry->streak = 0;
-      }
       continue;
     }
     if (entry == nullptr) {
@@ -277,6 +331,7 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
         continue;  // The table is full of choices to keep.
       }
     }
+    counted[entry - entries_] = true;
     if (entry->pending == verdict) {
       if (entry->streak < UINT8_MAX) {
         entry->streak++;
@@ -297,6 +352,13 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
       chosenFrames = frames;
     }
   }
+  // A verdict that did not hold this time, or a device no longer heard, starts again.
+  for (size_t i = 0; i < kAutoEntries; i++) {
+    if (!counted[i]) {
+      entries_[i].pending = Verdict::None;
+      entries_[i].streak = 0;
+    }
+  }
 
   // An empty budget goes before all else: the device auto added that spent the most.
   if (duty < kAutoRemoveAtDuty) {
@@ -312,8 +374,9 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
       if (!link.used || !monitor.isProxied(link.prefix) || !autoAdded(link.prefix)) {
         continue;
       }
+      // One that spent nothing would free nothing.
       const uint64_t spent = link.airtime.usedUs(nowUs);
-      if (spent >= topUs) {
+      if (spent > topUs) {
         topUs = spent;
         chosen = find(link.prefix);
         dutyRemoval = true;
@@ -350,7 +413,7 @@ bool AutoProxy::evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool d
     if (!monitor.setProxied(chosen->prefix, true, decision.direction)) {
       return false;
     }
-    chosen->flags = kAdded;
+    chosen->flags = kAdded | directionBits(decision.direction);
   } else {
     decision.direction = directionOf(monitor, chosen->prefix);
     monitor.setProxied(chosen->prefix, false);
@@ -384,26 +447,25 @@ const AutoDecision& AutoProxy::log(size_t index) const {
 size_t AutoProxy::save(uint8_t* out) const {
   size_t count = 0;
   for (const Entry& entry : entries_) {
-    if (entry.used && (entry.flags & kStored) != 0) {
-      uint8_t* at = out + 2 + count * kAutoEntryLen;
+    if (entry.used && ((entry.flags & kStored) != 0 || entry.stamp != 0)) {
+      uint8_t* at = out + kAutoHeaderLen + count * kAutoEntryLen;
       std::memcpy(at, entry.prefix, kPrefixLen);
       at[kPrefixLen] = entry.flags & kStored;
+      at[kPrefixLen + 1] = static_cast<uint8_t>(entry.stamp);
+      at[kPrefixLen + 2] = static_cast<uint8_t>(entry.stamp >> 8);
       count++;
     }
   }
   out[0] = enabled_ ? 1 : 0;
-  out[1] = static_cast<uint8_t>(count);
-  return 2 + count * kAutoEntryLen;
+  out[1] = static_cast<uint8_t>(enabledStamp_);
+  out[2] = static_cast<uint8_t>(enabledStamp_ >> 8);
+  out[3] = static_cast<uint8_t>(count);
+  return kAutoHeaderLen + count * kAutoEntryLen;
 }
 
 bool AutoProxy::load(const uint8_t* data, size_t length, uint64_t nowUs) {
-  if (length < 2 || data[0] > 1 || data[1] > kAutoEntries || length != 2 + data[1] * kAutoEntryLen) {
+  if (!wellFormed(data, length)) {
     return false;
-  }
-  for (size_t i = 0; i < data[1]; i++) {
-    if ((data[2 + i * kAutoEntryLen + kPrefixLen] & ~kStored) != 0) {
-      return false;  // A flag this version does not know.
-    }
   }
   // What only this node knows stays: when auto last changed a device, and which ones it
   // waits to add again.
@@ -412,37 +474,98 @@ bool AutoProxy::load(const uint8_t* data, size_t length, uint64_t nowUs) {
   for (Entry& entry : entries_) {
     entry = Entry{};
   }
-  for (size_t i = 0; i < data[1]; i++) {
-    const uint8_t* at = data + 2 + i * kAutoEntryLen;
+  for (size_t i = 0; i < data[3]; i++) {
+    const uint8_t* at = data + kAutoHeaderLen + i * kAutoEntryLen;
     Entry& entry = entries_[i];
     entry.used = true;
     std::memcpy(entry.prefix, at, kPrefixLen);
     entry.flags = at[kPrefixLen];
-    if ((entry.flags & kNever) != 0) {
-      entry.flags = kNever;  // The user's choice wins.
-    }
+    entry.stamp = stampAt(at + kPrefixLen + 1);
     entry.changedUs = nowUs;
+    seeStamp(entry.stamp);
   }
   for (const Entry& old : before) {
     if (!old.used) {
       continue;
     }
     Entry* entry = find(old.prefix);
+    if (entry == nullptr && (old.flags & kCooling) != 0) {
+      entry = entryFor(old.prefix);
+    }
     if (entry != nullptr) {
       entry->changedUs = old.changedUs;
-      if ((old.flags & kCooling) != 0 && entry->flags == 0) {
-        entry->flags = kCooling;
-      }
-    } else if ((old.flags & kCooling) != 0) {
-      entry = entryFor(old.prefix);
-      if (entry != nullptr) {
-        entry->flags = kCooling;
-        entry->changedUs = old.changedUs;
+      if ((entry->flags & kChoices) == 0) {
+        entry->flags |= old.flags & kCooling;
       }
     }
   }
   enabled_ = data[0] == 1;
+  enabledStamp_ = stampAt(data + 1);
+  seeStamp(enabledStamp_);
   forget();
+  return true;
+}
+
+bool AutoProxy::merge(const uint8_t* data, size_t length, bool deciding, bool& changed) {
+  changed = false;
+  if (!wellFormed(data, length)) {
+    return false;
+  }
+  // An entry takes the other node's version if the user chose there later, or, at the
+  // same choice, if the other node decides. A tie of two choices goes the same way.
+  const auto takes = [deciding](uint16_t theirs, uint16_t mine) {
+    return theirs > mine || (theirs == mine && !deciding);
+  };
+  const uint16_t theirEnabledStamp = stampAt(data + 1);
+  if (takes(theirEnabledStamp, enabledStamp_) && (data[0] == 1) != enabled_) {
+    enabled_ = data[0] == 1;
+    forget();
+    changed = true;
+  }
+  if (theirEnabledStamp > enabledStamp_) {
+    enabledStamp_ = theirEnabledStamp;
+  }
+  seeStamp(theirEnabledStamp);
+
+  bool mentioned[kAutoEntries] = {};
+  for (size_t i = 0; i < data[3]; i++) {
+    const uint8_t* at = data + kAutoHeaderLen + i * kAutoEntryLen;
+    const uint8_t flags = at[kPrefixLen];
+    const uint16_t stamp = stampAt(at + kPrefixLen + 1);
+    seeStamp(stamp);
+    Entry* entry = find(at);
+    const uint16_t mine = entry != nullptr ? entry->stamp : 0;
+    const uint8_t myFlags = entry != nullptr ? entry->flags & kStored : 0;
+    if (entry != nullptr) {
+      mentioned[entry - entries_] = true;
+    }
+    if (!takes(stamp, mine) || (flags == myFlags && stamp == mine)) {
+      continue;
+    }
+    if (entry == nullptr) {
+      entry = entryFor(at);
+      if (entry == nullptr) {
+        continue;
+      }
+      mentioned[entry - entries_] = true;
+    }
+    if (stamp > mine) {
+      entry->changedUs = 0;  // A choice of the user: nothing for auto to wait for.
+    }
+    entry->flags = flags;
+    entry->stamp = stamp;
+    entry->pending = Verdict::None;
+    entry->streak = 0;
+    changed = true;
+  }
+  // What the other node no longer holds, it holds as nothing chosen, nothing decided.
+  for (size_t i = 0; i < kAutoEntries; i++) {
+    Entry& entry = entries_[i];
+    if (entry.used && !mentioned[i] && entry.stamp == 0 && !deciding && (entry.flags & kStored) != 0) {
+      entry.flags = 0;
+      changed = true;
+    }
+  }
   return true;
 }
 

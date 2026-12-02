@@ -25,7 +25,7 @@ constexpr uint8_t kNameReplaces = 1;
 // ACKs go out in batches: few datagrams, and news well within the 3 s a frame waits.
 constexpr uint64_t kAcksIntervalUs = 250000;
 constexpr size_t kNamesPerHello = 4;
-// How often the valve node repeats the settings of auto proxy.
+// How often each node repeats the settings of auto proxy.
 constexpr uint64_t kAutoSyncIntervalUs = 60000000;
 
 bool sameId(const uint8_t* a, const uint8_t* b) { return std::memcmp(a, b, kNodeIdLen) == 0; }
@@ -389,6 +389,9 @@ void PairManager::onProxied(const uint8_t* payload, size_t length) {
     const uint8_t* entry = payload + 1 + i * kPairProxiedEntryLen;
     monitor_.setProxied(entry, true, static_cast<ProxyDirection>(entry[kPrefixLen]));
   }
+  if (autoProxy_ != nullptr) {
+    autoProxy_->reconcile(monitor_);  // A stale list cannot undo a choice or a decision.
+  }
   proxiedChanged_ = true;
 }
 
@@ -437,15 +440,19 @@ void PairManager::onAuto(const uint8_t* payload, size_t length, uint64_t nowUs) 
   if (autoProxy_ == nullptr) {
     return;
   }
-  uint8_t current[kAutoStateMax];
-  if (autoProxy_->save(current) == length && std::memcmp(current, payload, length) == 0) {
-    return;  // Nothing to write to flash.
-  }
-  if (!autoProxy_->load(payload, length, nowUs)) {
+  // Without roles, the node that elects them settles what auto decided.
+  const bool deciding = decidesAuto(nowUs) || (!hasAssignment_ && isDecider());
+  bool changed = false;
+  if (!autoProxy_->merge(payload, length, deciding, changed)) {
     rejected_++;
     return;
   }
-  autoChanged_ = true;
+  if (changed) {
+    autoChanged_ = true;
+    if (autoProxy_->reconcile(monitor_)) {
+      proxiedChanged_ = true;
+    }
+  }
 }
 
 bool PairManager::takeAutoChanged() {
@@ -559,12 +566,9 @@ void PairManager::tick(uint64_t nowUs) {
   }
   elect(nowUs);
   updateRole(nowUs);
-  if (autoProxy_ != nullptr && hasPeer_ && decidesAuto(nowUs) && nowUs >= nextAutoSyncUs_) {
+  if (autoProxy_ != nullptr && peerAlive(nowUs) && nowUs >= nextAutoSyncUs_) {
     nextAutoSyncUs_ = nowUs + kAutoSyncIntervalUs;
     syncAuto();
-    if (autoProxy_->enabled()) {
-      syncProxied();
-    }
   }
 
   if (wanted_ && role_ != Role::Single) {

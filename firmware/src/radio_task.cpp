@@ -334,6 +334,7 @@ void start(const Config& config) {
   if (config.autoStateLength > 0 && !autoProxy.load(config.autoState, config.autoStateLength, 0)) {
     Serial.println("The settings of auto proxy were unreadable: it is off.");
   }
+  autoProxy.reconcile(monitor);  // The two were saved apart: a restart may fall between.
   engine.setPeer(&pair);
   pair.setNames(&names);
   pair.setAutoProxy(&autoProxy);

@@ -17,7 +17,13 @@
 //   A device auto removed for the last two reasons stays off for kAutoCooldownUs.
 //
 // The user's choice for a device always wins: always proxied, never proxied, or left to
-// auto. A device the user put on the list counts as always.
+// auto. A device the user put on the list before there was a choice counts as always.
+//
+// In a pair both nodes keep the same table, and send it to each other. Each choice of the
+// user carries a stamp, one higher than any the node has seen, so the newer choice wins on
+// both nodes, whichever datagram arrives first. What auto decided is the deciding node's:
+// the other node takes it, and the deciding node keeps its own. The list of proxied
+// devices follows the table (reconcile), so a list from the other node cannot undo either.
 //
 // All storage is fixed in size, so this runs in the radio task without the heap.
 #pragma once
@@ -38,11 +44,14 @@ constexpr uint64_t kAutoHoldUs = 6 * 3600ULL * 1000000ULL;
 constexpr uint64_t kAutoCooldownUs = 24 * 3600ULL * 1000000ULL;
 constexpr float kAutoAddBelowDuty = 0.7f;
 constexpr float kAutoRecoveredRate = 0.9f;
-constexpr size_t kAutoEntries = kMaxDevices;
+// Room for every proxied device and a dozen more choices, in one signed pair datagram.
+constexpr size_t kAutoEntries = 28;
 constexpr size_t kAutoLogSize = 8;
-// enabled, count, then per device: prefix and flags. In flash and to the other node.
-constexpr size_t kAutoEntryLen = kPrefixLen + 1;
-constexpr size_t kAutoStateMax = 2 + kAutoEntries * kAutoEntryLen;
+// enabled, its stamp (2), count, then per device: prefix, flags and stamp (2). In flash
+// and to the other node.
+constexpr size_t kAutoHeaderLen = 4;
+constexpr size_t kAutoEntryLen = kPrefixLen + 3;
+constexpr size_t kAutoStateMax = kAutoHeaderLen + kAutoEntries * kAutoEntryLen;
 
 // What the user chose for a device.
 enum class ProxyControl : uint8_t {
@@ -72,18 +81,16 @@ struct AutoDecision {
 class AutoProxy {
  public:
   bool enabled() const { return enabled_; }
-  // Turning it off keeps the list as it is.
+  // The user's switch. Turning it off keeps the list as it is.
   void setEnabled(bool enabled);
 
-  // What the user chose. `monitor` tells a device the user put on the list from one auto
-  // added: those are Always and Auto.
   ProxyControl control(const LinkMonitor& monitor, const uint8_t* prefix) const;
   bool autoAdded(const uint8_t* prefix) const;
   // True if auto removed the device as unneeded, and leaves it off.
   bool rejected(const uint8_t* prefix) const;
   // The user's choice. Changes the list in `monitor` to match: Never takes the device
   // off, Always puts it on in `direction`, and Auto keeps it as it is, now auto's.
-  // Returns false if the list or this table is full.
+  // Returns false, and changes nothing, if the list or this table is full.
   bool setControl(LinkMonitor& monitor, const uint8_t* prefix, ProxyControl control,
                   ProxyDirection direction = ProxyDirection::Both);
 
@@ -91,6 +98,12 @@ class AutoProxy {
   // while it is not known which one does. Returns true if the list in `monitor` changed,
   // and the decision in `out`.
   bool evaluate(LinkMonitor& monitor, const ProxyEngine* engine, bool deciding, uint64_t nowUs, AutoDecision& out);
+
+  // Puts the list in `monitor` in line with the table: a device auto added or the user
+  // wants always is on it, in its direction, and any other device in the table is off
+  // it. A device the table does not hold is left as it is. Returns true if the list
+  // changed.
+  bool reconcile(LinkMonitor& monitor) const;
 
   // The latest decisions, newest first. evaluate() records its own.
   void record(const AutoDecision& decision);
@@ -100,9 +113,13 @@ class AutoProxy {
   // The setting and the choices per device, for flash and for the other node. Returns
   // the length; `out` holds kAutoStateMax.
   size_t save(uint8_t* out) const;
-  // Replaces the setting and the choices. Returns false, and changes nothing, if the
-  // data is malformed.
+  // Replaces the setting and the choices, from flash. Returns false, and changes
+  // nothing, if the data is malformed.
   bool load(const uint8_t* data, size_t length, uint64_t nowUs);
+  // Takes in the table of the other node: a newer choice of the user, and, unless this
+  // node decides (`deciding`), what auto decided there. Returns false, and changes
+  // nothing, if the data is malformed; `changed` says whether anything was taken.
+  bool merge(const uint8_t* data, size_t length, bool deciding, bool& changed);
 
  private:
   enum class Verdict : uint8_t { None, AddToValve, AddToBridge, Unneeded, Recovered };
@@ -113,6 +130,7 @@ class AutoProxy {
     uint8_t flags;
     Verdict pending;
     uint8_t streak;
+    uint16_t stamp;  // Of the user's latest choice for the device; 0 for none.
     uint64_t changedUs;
   };
 
@@ -120,8 +138,12 @@ class AutoProxy {
   const Entry* find(const uint8_t* prefix) const;
   Entry* entryFor(const uint8_t* prefix);
   void forget();
+  uint16_t nextStamp();
+  void seeStamp(uint16_t stamp);
 
   bool enabled_ = false;
+  uint16_t enabledStamp_ = 0;
+  uint16_t clock_ = 0;  // The highest stamp seen.
   Entry entries_[kAutoEntries] = {};
   uint64_t nextEvalUs_ = 0;
   bool changedOnce_ = false;

@@ -2922,8 +2922,8 @@ void test_auto_proxy_removes_a_valve_the_proxy_does_not_help_and_leaves_it_off()
 
   // It misses the bridge again, but auto leaves it off until the user hands it back.
   traffic(monitor, kFar, 40, 0, removed + kMinute, 2 * kHour, 100);
-  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, removed + 2 * kHour + 2 * kMinute, 30,
-                                                  decision, &engine));
+  TEST_ASSERT_EQUAL_UINT64(
+      0, evaluateUntilChange(autoProxy, monitor, removed + 2 * kHour + 2 * kMinute, 30, decision, &engine));
   TEST_ASSERT_TRUE(monitor.isProxied(kOther));
   TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Auto));
   TEST_ASSERT_FALSE(autoProxy.rejected(kFar));
@@ -2967,10 +2967,10 @@ void test_auto_proxy_settings_survive_a_restart() {
   monitor.setProxied(kFar, true, ProxyDirection::ToValve);
   autoProxy.setControl(monitor, kFar, ProxyControl::Auto);
   autoProxy.setControl(monitor, kOther, ProxyControl::Never);
-  autoProxy.setControl(monitor, kThird, ProxyControl::Always);
+  autoProxy.setControl(monitor, kThird, ProxyControl::Always, ProxyDirection::ToBridge);
   uint8_t state[kAutoStateMax];
   const size_t length = autoProxy.save(state);
-  TEST_ASSERT_EQUAL_size_t(2 + 2 * kAutoEntryLen, length);  // An Always device needs no entry.
+  TEST_ASSERT_EQUAL_size_t(kAutoHeaderLen + 3 * kAutoEntryLen, length);
 
   AutoProxy restarted;
   TEST_ASSERT_TRUE(restarted.load(state, length, 0));
@@ -2979,6 +2979,14 @@ void test_auto_proxy_settings_survive_a_restart() {
   TEST_ASSERT_TRUE(restarted.control(monitor, kFar) == ProxyControl::Auto);
   TEST_ASSERT_TRUE(restarted.control(monitor, kOther) == ProxyControl::Never);
   TEST_ASSERT_TRUE(restarted.control(monitor, kThird) == ProxyControl::Always);
+  // The list in flash was saved apart, and may be older: it follows the settings.
+  LinkMonitor older;
+  older.setProxied(kOther, true);
+  TEST_ASSERT_TRUE(restarted.reconcile(older));
+  TEST_ASSERT_FALSE(older.isProxied(kOther));
+  TEST_ASSERT_TRUE(older.isProxied(kFar) && !older.proxiesUplink(kFar));
+  TEST_ASSERT_TRUE(older.isProxied(kThird) && !older.proxiesDownlink(kThird));
+  TEST_ASSERT_FALSE(restarted.reconcile(older));
 
   // Malformed data changes nothing.
   AutoProxy fresh;
@@ -2988,19 +2996,19 @@ void test_auto_proxy_settings_survive_a_restart() {
   std::memcpy(bad, state, length);
   bad[0] = 2;
   TEST_ASSERT_FALSE(fresh.load(bad, length, 0));
+  const size_t firstFlags = kAutoHeaderLen + kPrefixLen;
+  for (const uint8_t flags : {0x80, 0x03, 0x30}) {  // Unknown, two choices, unknown direction.
+    std::memcpy(bad, state, length);
+    bad[firstFlags] = flags;
+    TEST_ASSERT_FALSE(fresh.load(bad, length, 0));
+  }
   std::memcpy(bad, state, length);
-  bad[2 + kPrefixLen] = 0x10;  // A flag this version does not know.
-  TEST_ASSERT_FALSE(fresh.load(bad, length, 0));
-  std::memcpy(bad, state, length);
-  bad[1] = kAutoEntries + 1;
-  TEST_ASSERT_FALSE(fresh.load(bad, 2 + (kAutoEntries + 1) * kAutoEntryLen, 0));
+  bad[3] = kAutoEntries + 1;
+  TEST_ASSERT_FALSE(fresh.load(bad, kAutoHeaderLen + (kAutoEntries + 1) * kAutoEntryLen, 0));
+  bool changed = true;
+  TEST_ASSERT_FALSE(fresh.merge(bad, length, true, changed));
+  TEST_ASSERT_FALSE(changed);
   TEST_ASSERT_FALSE(fresh.enabled());
-  TEST_ASSERT_FALSE(fresh.autoAdded(kFar));
-
-  // Never wins over added.
-  std::memcpy(bad, state, length);
-  bad[2 + kPrefixLen] = 3;
-  TEST_ASSERT_TRUE(fresh.load(bad, length, 0));
   TEST_ASSERT_FALSE(fresh.autoAdded(kFar));
 }
 
@@ -3068,6 +3076,90 @@ void test_the_valve_node_repeats_auto_settings_and_the_list() {
   TEST_ASSERT_TRUE(autoA.autoAdded(kFar));
   TEST_ASSERT_TRUE(a.pair.takeAutoChanged());
   TEST_ASSERT_TRUE(a.pair.takeProxiedChanged());
+}
+
+void test_a_lost_choice_on_the_bridge_node_is_not_undone() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  pairUp(a, b);
+  autoB.setEnabled(true);
+  b.monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  autoB.setControl(b.monitor, kFar, ProxyControl::Auto);
+  b.pair.syncAuto();
+  advance(a, b, 1000000);
+  TEST_ASSERT_TRUE(a.monitor.isProxied(kFar));
+  // On the bridge node the user wants kOther always and kFar never; the datagrams are lost.
+  autoA.setControl(a.monitor, kOther, ProxyControl::Always, ProxyDirection::ToValve);
+  autoA.setControl(a.monitor, kFar, ProxyControl::Never);
+  // The valve node's repeat arrives, and then the bridge node's.
+  advance(a, b, 61000000);
+  for (Node* node : {&a, &b}) {
+    TEST_ASSERT_TRUE(node->monitor.isProxied(kOther));
+    TEST_ASSERT_FALSE(node->monitor.isProxied(kFar));
+  }
+  TEST_ASSERT_TRUE(autoA.control(a.monitor, kFar) == ProxyControl::Never);
+  TEST_ASSERT_TRUE(autoB.control(b.monitor, kFar) == ProxyControl::Never);
+  TEST_ASSERT_TRUE(autoB.control(b.monitor, kOther) == ProxyControl::Always);
+}
+
+void test_stale_settings_of_the_bridge_node_keep_the_valve_nodes_decisions() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  pairUp(a, b);
+  TEST_ASSERT_TRUE(b.pair.decidesAuto(b.port.clock));
+  autoB.setEnabled(true);
+  b.monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  autoB.setControl(b.monitor, kFar, ProxyControl::Auto);
+  b.pair.syncAuto();
+  advance(a, b, 1000000);
+  TEST_ASSERT_TRUE(autoA.autoAdded(kFar));
+  // The valve node takes kFar off for the budget; the news is lost.
+  const uint64_t start = b.port.clock;
+  b.engine.duty().record(DutyCycleLimiter::kBudgetUs * 19 / 20, start);
+  b.monitor.mutableLink(kFar)->airtime.record(5000000, start);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(start + 2 * kAutoEvalUs,
+                           evaluateUntilChange(autoB, b.monitor, start, 3, decision, &b.engine));
+  TEST_ASSERT_TRUE(decision.reason == AutoReason::DutyHigh);
+  // The user changes another device on the bridge node, which still has kFar on its list.
+  autoA.setControl(a.monitor, kOther, ProxyControl::Never);
+  a.pair.syncAuto();
+  a.pair.syncProxied();
+  advance(a, b, 1000000);
+  TEST_ASSERT_FALSE(b.monitor.isProxied(kFar));
+  TEST_ASSERT_FALSE(autoB.autoAdded(kFar));
+  TEST_ASSERT_TRUE(autoB.control(b.monitor, kOther) == ProxyControl::Never);
+  // The valve node's repeat brings the bridge node in line.
+  advance(a, b, 61000000);
+  TEST_ASSERT_FALSE(a.monitor.isProxied(kFar));
+  TEST_ASSERT_FALSE(autoA.autoAdded(kFar));
+}
+
+void test_auto_proxy_removes_nothing_that_spent_nothing() {
+  FakePort port;
+  LinkMonitor monitor;
+  ProxyEngine engine(port, monitor);
+  monitor.setBridge(kBridge);
+  trafficOf(monitor, {{kFar, 40}, {kThird, 40}}, 40, kMinute, 2 * kHour);
+  monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  monitor.setProxied(kThird, true, ProxyDirection::ToValve);  // The user's, and it spends it all.
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  autoProxy.setControl(monitor, kFar, ProxyControl::Auto);
+  const uint64_t start = 3 * kHour;
+  monitor.mutableLink(kThird)->airtime.record(30000000, start);
+  engine.duty().record(DutyCycleLimiter::kBudgetUs * 19 / 20, start);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, start, 5, decision, &engine));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
 }
 
 void test_bad_auto_settings_from_the_other_node_are_refused() {
@@ -3296,6 +3388,9 @@ int main() {
   RUN_TEST(test_auto_settings_travel_to_the_other_node);
   RUN_TEST(test_the_valve_node_repeats_auto_settings_and_the_list);
   RUN_TEST(test_bad_auto_settings_from_the_other_node_are_refused);
+  RUN_TEST(test_a_lost_choice_on_the_bridge_node_is_not_undone);
+  RUN_TEST(test_stale_settings_of_the_bridge_node_keep_the_valve_nodes_decisions);
+  RUN_TEST(test_auto_proxy_removes_nothing_that_spent_nothing);
   RUN_TEST(test_status_shows_auto_proxy);
   return UNITY_END();
 }
