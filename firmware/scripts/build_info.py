@@ -2,7 +2,8 @@
 
 The version comes from the VERSION file in the repository root, the variant from the
 environment, as in the name of a release file, and the dashboard from
-firmware/web/dashboard.html, embedded as a string.
+firmware/web/dashboard.html, embedded as a string without its indentation and comment
+lines.
 """
 
 from pathlib import Path
@@ -21,6 +22,9 @@ env.Append(  # noqa: F821
 )
 
 page = (project / "web" / "dashboard.html").read_text(encoding="utf-8")
+# Indentation, blank lines and whole-line // comments are for the reader of the source,
+# not for the flash. The page has no <pre>, so no whitespace in it matters.
+page = "\n".join(text for line in page.splitlines() if (text := line.strip()) and not text.startswith("//")) + "\n"
 if ")TADOGADOHTML" in page:
     raise ValueError("dashboard.html contains the raw string delimiter )TADOGADOHTML")
 generated = project / "src" / "generated"

@@ -7,40 +7,52 @@
 <style>
   :root {
     --bg: #f6f7f8; --panel: #ffffff; --text: #1b1f24; --muted: #5f6b76;
-    --line: #dfe3e7; --accent: #0b6bcb; --good: #1a7f4b; --warn: #a86400; --bad: #c0362c;
+    --line: #dfe3e7; --edge: #858f99; --accent: #0b6bcb; --good: #1a7f4b; --warn: #955800; --bad: #c0362c;
     --act-bg: #fdf0ee; --watch-bg: #fdf6e9; --info-bg: #eef5fc;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #14171a; --panel: #1d2125; --text: #e7eaed; --muted: #9aa5af;
-      --line: #30363c; --accent: #5aa9f0; --good: #4cc38a; --warn: #e0a84a; --bad: #f0786c;
+      --line: #30363c; --edge: #6b7580; --accent: #5aa9f0; --good: #4cc38a; --warn: #e0a84a; --bad: #f0786c;
       --act-bg: #2a1d1b; --watch-bg: #2a2418; --info-bg: #17222d;
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width: 1280px; margin: 0 auto; padding: 0 16px 24px; }
   header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 14px 0 10px; }
   header .spacer { flex: 1; }
+  header .meta { flex-basis: 100%; margin: 0; font-size: 13px; }
   h1 { font-size: 20px; margin: 0; }
   h2 { font-size: 15px; margin: 0 0 8px; }
   h3 { font-size: 14px; margin: 0; }
   a { color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  ::placeholder { color: var(--muted); opacity: 1; }
   .pill { padding: 2px 10px; border-radius: 999px; font-size: 13px; font-weight: 600;
           border: 1px solid var(--line); background: var(--panel); }
   .pill.proxy { color: var(--good); border-color: var(--good); }
   .pill.monitor { color: var(--accent); border-color: var(--accent); }
+  .pill.waiting { color: var(--warn); border-color: var(--warn); }
   .pill.stale { color: var(--bad); border-color: var(--bad); }
   .muted { color: var(--muted); }
   .mono { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
-  nav.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 16px; overflow-x: auto;
-             position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  .top { position: sticky; top: 0; background: var(--bg); z-index: 2; margin-bottom: 16px; }
+  nav.tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--line); }
   nav.tabs a { padding: 9px 14px; color: var(--muted); text-decoration: none; font-weight: 600; font-size: 14px;
                border-bottom: 2px solid transparent; white-space: nowrap; }
+  nav.tabs a:focus-visible { outline-offset: -2px; }
   nav.tabs a.active { color: var(--accent); border-bottom-color: var(--accent); }
+  @media (max-width: 480px) { nav.tabs a { padding: 9px 10px; } }
+  #readonly { margin: 0 0 8px; } #readonly:empty { display: none; }
+  #notice { margin: 0; }
+  #notice span:not(:empty) { display: block; padding: 8px 0; font-weight: 600; }
+  #stale, #error { color: var(--bad); }
+  body.stale section[data-tab] { opacity: .5; }
   .badge { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 6px; border-radius: 9px;
-           font-size: 12px; line-height: 18px; text-align: center; color: #fff; background: var(--warn); }
+           font-size: 12px; line-height: 18px; text-align: center; color: var(--panel); background: var(--warn); }
   .badge.act { background: var(--bad); }
   section[data-tab] { display: none; }
   section[data-tab].shown { display: block; }
@@ -53,22 +65,34 @@
   .bar > span { display: block; height: 100%; background: var(--good); }
   .bar > span.warn { background: var(--warn); }
   .bar > span.bad { background: var(--bad); }
-  .cols { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  .cols { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; align-items: start; }
   @media (max-width: 860px) { .cols { grid-template-columns: 1fr; } }
-  .advice { border: 1px solid var(--line); border-left-width: 4px; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
-  .advice.act { border-left-color: var(--bad); background: var(--act-bg); }
-  .advice.watch { border-left-color: var(--warn); background: var(--watch-bg); }
-  .advice.info { border-left-color: var(--accent); background: var(--info-bg); }
-  .advice .head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
-  .advice .level { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
-  .advice.act .level { color: var(--bad); } .advice.watch .level { color: var(--warn); } .advice.info .level { color: var(--accent); }
+  /* On a phone the advice comes first, the counters after it. */
+  @media (max-width: 600px) {
+    section[data-tab="overview"].shown { display: flex; flex-direction: column; }
+    .cols, .cols > div { display: contents; }
+    .grid { order: 2; } .cols .panel { order: 3; }
+    .tile .value { font-size: 18px; }
+  }
+  .advice { --c: var(--accent); border: 1px solid var(--line); border-color: color-mix(in srgb, var(--c) 40%, var(--line));
+            border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--info-bg); }
+  .advice.act { --c: var(--bad); background: var(--act-bg); }
+  .advice.watch { --c: var(--warn); background: var(--watch-bg); }
+  .advice .head { display: flex; gap: 8px; align-items: baseline; }
+  .advice .level { flex: none; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+                   padding: 0 7px; border-radius: 999px; color: var(--panel); background: var(--c); }
+  .advice h3 { text-wrap: balance; }
   .advice p { margin: 6px 0; }
   .advice ul { margin: 4px 0 8px; padding-left: 18px; font-size: 13px; }
+  .advice li { margin: 2px 0; }
+  .advice li button { margin-left: 6px; }
   .checks { list-style: none; padding: 0; margin: 0; }
   .checks li { padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
   .checks li:last-child { border-bottom: none; }
   .checks li::before { content: "\2713"; color: var(--good); font-weight: 700; margin-right: 8px; }
-  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
+  .checks li.fail::before { content: "\2717"; color: var(--bad); }
+  .checks li.wait::before { content: "\2013"; color: var(--muted); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
   .dot.act { background: var(--bad); } .dot.watch { background: var(--warn); } .dot.info { background: var(--accent); }
   .scroll { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -76,24 +100,33 @@
   th, td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
   tr:last-child td { border-bottom: none; }
   td.mono { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  /* The device column stays in view while the table scrolls sideways. */
+  #devices td:first-child, #devicesHead th:first-child { position: sticky; left: 0; z-index: 1;
+    background: var(--panel); box-shadow: 1px 0 0 var(--line); padding-left: 2px; }
   .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
   button { font: inherit; padding: 4px 10px; border-radius: 6px; cursor: pointer;
-           border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+           border: 1px solid var(--edge); background: var(--bg); color: var(--text); }
   button.on { border-color: var(--good); color: var(--good); }
   button.primary { border-color: var(--accent); color: var(--accent); }
   button:disabled { cursor: not-allowed; opacity: .55; }
-  input { font: inherit; padding: 4px 8px; border-radius: 6px; width: 170px;
-          border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  input { font: inherit; padding: 4px 8px; border-radius: 6px;
+          border: 1px solid var(--edge); background: var(--bg); color: var(--text); }
+  #token { width: 170px; }
   select { font: inherit; padding: 3px 6px; border-radius: 6px;
-           border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+           border: 1px solid var(--edge); background: var(--bg); color: var(--text); }
   select.on { border-color: var(--good); color: var(--good); }
+  @media (pointer: coarse) { button, select, input, nav.tabs a { min-height: 44px; } }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .between { justify-content: space-between; margin-bottom: 8px; }
   .between h2 { margin: 0; }
   .seg button.active { border-color: var(--accent); color: var(--accent); }
   .sub { font-size: 12px; color: var(--muted); }
   .tile .sub { margin-top: 4px; }
-  #error { color: var(--bad); }
+  .note { font-weight: 600; }
+  details { margin-top: 8px; font-size: 13px; }
+  summary { cursor: pointer; color: var(--accent); }
+  dt { font-weight: 600; margin-top: 6px; }
+  dd { margin: 0; color: var(--muted); }
   .tag { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); margin-left: 6px; }
   .autolog { list-style: none; padding: 0; margin: 8px 0 0; font-size: 13px; }
   .autolog li { padding: 4px 0; border-bottom: 1px solid var(--line); }
@@ -105,23 +138,25 @@
   <header>
     <h1>Tado-gado Relay</h1>
     <span id="mode" class="pill">connecting</span>
-    <span id="role" class="muted"></span>
-    <span id="uptime" class="muted"></span>
     <span class="spacer"></span>
     <a id="otherNode" hidden></a>
     <input id="token" type="password" placeholder="Admin token" autocomplete="off" aria-label="Admin token"
            title="Enter the admin token once; every tab can then change settings">
     <button id="modeButton" disabled>Switch mode</button>
+    <p class="meta muted"><span id="role"></span> · <span id="uptime"></span></p>
   </header>
-  <p class="controls" style="margin:0"><span id="readonly" class="muted"></span><span id="error"></span></p>
+  <p id="readonly" class="muted"></p>
 
-  <nav class="tabs" id="tabs">
-    <a href="#overview">Overview<span class="badge" id="adviceCount" hidden></span></a>
-    <a href="#devices">Devices</a>
-    <a href="#pair">Pair &amp; radio</a>
-    <a href="#frames">Live frames</a>
-    <a href="#settings">Settings</a>
-  </nav>
+  <div class="top">
+    <nav class="tabs" id="tabs">
+      <a href="#overview">Overview<span class="badge" id="adviceCount" hidden></span></a>
+      <a href="#devices">Devices</a>
+      <a href="#pair">Pair &amp; radio</a>
+      <a href="#frames">Live frames</a>
+      <a href="#settings">Settings</a>
+    </nav>
+    <p id="notice" role="status"><span id="stale"></span><span id="error"></span></p>
+  </div>
 
   <section data-tab="overview">
     <section class="grid">
@@ -151,7 +186,7 @@
           <ul class="autolog" id="autoLog"></ul>
         </div>
         <div class="panel">
-          <h2>Checks that pass</h2>
+          <h2>Checks</h2>
           <ul class="checks" id="checks"></ul>
         </div>
         <div class="panel">
@@ -181,18 +216,19 @@
       <p class="muted" data-locked hidden></p>
       <div class="scroll">
         <table>
-          <thead><tr>
-            <th></th><th>Device</th><th>RSSI</th><th>Last seen</th><th title="Frames of the device that the bridge answered">Uplink ACK</th>
+          <thead id="devicesHead"><tr>
+            <th>Device</th><th title="Whether this node answers and delivers frames for the device, and in which direction">Proxy</th><th title="Signal strength of the device at this node. LQI in the tooltip of each value">RSSI</th><th>Last seen</th><th title="Frames of the device that the bridge answered">Uplink ACK</th>
             <th title="Frames of the bridge that the device answered. Below: behind a short wake-up train, when the bridge knew when the device listens, and behind a long one, when it did not">Downlink ACK</th><th>Retries</th>
             <th title="Frames the device sent per hour. A valve that sends far more than the others often has weak batteries">Frames / h</th>
             <th title="Wake-up trains for the device that this node heard, from any sender">Trains for it</th>
             <th title="Frames this node handled for the device: the ones it answered, and the ones the other node gave it to deliver">Proxied</th><th>Failed</th><th class="valveOnly" title="Frames this node got to deliver that the device had already answered to the bridge itself. A dash: this node hears the device and the bridge node at about the same strength, so it cannot tell their answers apart">Had it</th>
-            <th title="What this node sent for the device, out of its own budget">Airtime, last hour</th><th>Proxy</th>
+            <th title="What this node sent for the device, out of its own budget">Airtime, last hour</th>
           </tr></thead>
-          <tbody id="devices"><tr><td colspan="14" class="muted">No devices heard yet.</td></tr></tbody>
+          <tbody id="devices"><tr><td colspan="13" class="muted">No devices heard yet.</td></tr></tbody>
         </table>
       </div>
       <p><button id="rareButton" hidden></button></p>
+      <details><summary>What the columns mean</summary><dl id="columnHelp"></dl></details>
     </div>
   </section>
 
@@ -287,8 +323,15 @@ function nameButton(d, canName) {
 }
 
 function duration(seconds) {
-  const h = Math.floor(seconds / 3600), m = Math.floor(seconds % 3600 / 60);
-  return `up ${h}h ${m}m ${seconds % 60}s`;
+  const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600), m = Math.floor(seconds % 3600 / 60);
+  return 'up ' + (d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min ${seconds % 60} s`);
+}
+
+// How long ago, in the largest unit that still reads well.
+function ago(seconds) {
+  if (seconds === null || seconds === undefined) return '-';
+  return seconds < 90 ? `${Math.round(seconds)} s` : seconds < 5400 ? `${Math.round(seconds / 60)} min`
+    : seconds < 172800 ? `${(seconds / 3600).toFixed(1)} h` : `${Math.round(seconds / 86400)} d`;
 }
 
 function rateOf(acked, unacked) {
@@ -302,13 +345,14 @@ function rateCell(acked, unacked, below = '') {
   const rate = rateOf(acked, unacked);
   const title = `${acked} of ${acked + unacked} answered`;
   if (rate === null) return `<td class="muted">-${below}</td>`;
-  const cls = rate >= 0.9 ? 'good' : rate >= 0.6 ? 'warn' : 'bad';
+  // Only what needs a look gets a colour; a good value stays plain.
+  const cls = rate >= 0.9 ? '' : rate >= 0.6 ? 'warn' : 'bad';
   return `<td title="${title}"><span class="${cls}">${percent(rate)}</span>${below}</td>`;
 }
 
 function rssiClass(rssi) {
   if (rssi === null) return '';
-  return rssi >= -85 ? 'good' : rssi >= -97 ? 'warn' : 'bad';
+  return rssi >= -85 ? '' : rssi >= -97 ? 'warn' : 'bad';
 }
 
 function airtime(used) {
@@ -363,7 +407,7 @@ function proxySelect(d, canControl) {
   const retry = d.auto_rejected && !d.proxied ? option('retry', 'Auto: try again') : '';
   const first = managed ? option('auto', auto) + retry + option('never', 'Never') : option('off', 'Off');
   const tag = d.proxied && d.proxy_control === 'auto' ? '<span class="tag" title="Auto proxy put it on the list">auto</span>' : '';
-  return `<select data-device="${escapeHtml(d.device)}" class="${d.proxied ? 'on' : ''}" ${canControl ? '' : 'disabled'}
+  return `<select data-device="${escapeHtml(d.device)}" data-value="${value}" class="${d.proxied ? 'on' : ''}" ${canControl ? '' : 'disabled'}
       aria-label="Proxy for ${escapeHtml(d.name || d.device)}">
     ${first}${option('both', way('both'))}${option('downlink', way('downlink'))}${option('uplink', way('uplink'))}</select>${tag}`;
 }
@@ -466,39 +510,74 @@ function adviceWords(a, s) {
   }
 }
 
-function adviceCard(a, s, canControl) {
-  const w = adviceWords(a, s);
+// Several valves with the same advice share one card.
+const MANY = {
+  proxy_to_valve: n => `${n} valves miss the bridge: proxy them to the valve`,
+  proxy_to_bridge: n => `The bridge misses ${n} valves: proxy them to the bridge`,
+  weak_link: n => `${n} valves answer 80 to 90% of the bridge's frames`,
+  proxy_unneeded: n => `${n} valves often reach the bridge without the proxy`,
+  cannot_judge: n => `Cannot tell whether ${n} valves still need the proxy`,
+  chatty: n => `${n} valves send far more frames than a normal valve`,
+};
+
+function setButton(a, w, s, canControl) {
   const device = a.device && s.devices.find(d => d.device === a.device);
-  const set = w.set && device && device.kind !== 'bridge'
+  return w.set && device && device.kind !== 'bridge'
     ? `<button class="primary" data-advice-device="${escapeHtml(a.device)}" data-advice-set="${w.set}" ${canControl ? '' : 'disabled'}
         title="${canControl ? 'Asks you first' : 'Enter the admin token first'}">Set proxy: ${DIRECTION[w.set]}…</button>` : '';
+}
+
+function adviceCard(list, s, canControl) {
+  const a = list[0], w = adviceWords(a, s), many = list.length > 1;
+  const title = many ? (MANY[a.kind] ? MANY[a.kind](list.length) : `${w.title}, and ${list.length - 1} more`) : w.title;
+  const facts = many ? list.map(x => {
+    const v = adviceWords(x, s);
+    return `<li><strong>${label(x.device)}</strong>${v.facts.length ? ': ' + v.facts.map(escapeHtml).join(' · ') : ''}${setButton(x, v, s, canControl)}</li>`;
+  }) : w.facts.map(f => `<li>${escapeHtml(f)}</li>`);
+  const set = many ? '' : setButton(a, w, s, canControl);
   const go = a.device ? '<button data-goto="devices">Show in Devices</button>' : w.tab ? `<button data-goto="${w.tab}">Open</button>` : '';
   return `<div class="advice ${a.level}">
-    <div class="head"><span class="level">${LEVEL[a.level] || a.level}</span><h3>${escapeHtml(w.title)}</h3></div>
+    <div class="head"><span class="level">${LEVEL[a.level] || a.level}</span><h3>${escapeHtml(title)}</h3></div>
     <p>${escapeHtml(w.text)}</p>
-    ${w.facts.length ? `<ul>${w.facts.map(f => `<li>${escapeHtml(f)}</li>`).join('')}</ul>` : ''}
+    ${facts.length ? `<ul>${facts.join('')}</ul>` : ''}
     ${w.hint || set || go ? `<div class="controls">${w.hint ? `<span class="sub">${escapeHtml(w.hint)}</span>` : ''}${set}${go}</div>` : ''}
   </div>`;
 }
 
+const ORDER = { act: 3, watch: 2, info: 1 };
+
 function adviceLevels(s) {
-  const byDevice = {}, order = { act: 3, watch: 2, info: 1 };
+  const byDevice = {};
   for (const a of s.advice || []) {
-    if (a.device && (order[a.level] || 0) > (order[byDevice[a.device]] || 0)) byDevice[a.device] = a.level;
+    if (a.device && (ORDER[a.level] || 0) > (ORDER[byDevice[a.device]] || 0)) byDevice[a.device] = a.level;
   }
   return byDevice;
 }
 
+// Most urgent first; advice of one kind and level in one group, in the order the node gave it.
+function adviceGroups(advice) {
+  const groups = new Map();
+  for (const a of advice) {
+    const key = a.kind + '/' + a.level;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(a);
+  }
+  return [...groups.values()].sort((x, y) => (ORDER[y[0].level] || 0) - (ORDER[x[0].level] || 0));
+}
+
+// [true: passes, false: fails, null: not known yet, text]
 function checks(s) {
-  const out = [], c = s.counters;
-  if (s.ack_latency_ms && s.ack_latency_ms.p95 <= 8) out.push(`ACK latency p95 ${s.ack_latency_ms.p95} ms, under 8 ms`);
-  if (s.pair && s.pair.peer_alive) out.push('The other node is reachable');
-  if (s.mode === 'proxy' && !c.duty_blocked) out.push('No frame refused for lack of budget');
-  if (s.mode === 'proxy' && !c.tx_errors) out.push('No transmit errors');
-  if (c.verified_acks > 0) out.push(`${c.verified_acks.toLocaleString()} verified ACKs: the radio settings fit`);
-  if (s.radio && s.radio.found) out.push('The CC1101 answers');
-  if (s.memory && s.memory.min_free > 40000) out.push(`Memory: ${Math.round(s.memory.free / 1024)} kB free`);
-  return out;
+  const out = [], c = s.counters, peer = s.pair && s.pair.peer;
+  if (s.ack_latency_ms) out.push([s.ack_latency_ms.p95 <= 8, `ACK latency p95 ${s.ack_latency_ms.p95} ms, ${s.ack_latency_ms.p95 <= 8 ? 'under' : 'above'} 8 ms`]);
+  if (peer) out.push([s.pair.peer_alive, s.pair.peer_alive ? 'The other node is reachable' : 'The other node does not answer']);
+  if (s.mode === 'proxy') out.push([!c.duty_blocked, c.duty_blocked ? `${c.duty_blocked.toLocaleString()} frames refused for lack of budget` : 'No frame refused for lack of budget']);
+  if (s.mode === 'proxy') out.push([!c.tx_errors, c.tx_errors ? `${c.tx_errors.toLocaleString()} transmit errors` : 'No transmit errors']);
+  out.push(c.verified_acks > 0 ? [true, `${c.verified_acks.toLocaleString()} verified ACKs: the radio settings fit`]
+    : [null, 'No verified ACK yet: the radio settings are not proven']);
+  if (s.radio) out.push([s.radio.found, s.radio.found ? 'The CC1101 answers' : 'No CC1101 found']);
+  if (s.memory && s.memory.min_free > 40000) out.push([true, `Memory: ${Math.round(s.memory.free / 1024)} kB free`]);
+  const rank = x => x[0] === false ? 0 : x[0] === null ? 1 : 2;
+  return out.sort((x, y) => rank(x) - rank(y));
 }
 
 function renderAdvice(s, canControl) {
@@ -507,14 +586,17 @@ function renderAdvice(s, canControl) {
   $('adviceCount').hidden = urgent.length === 0;
   $('adviceCount').textContent = urgent.length;
   $('adviceCount').className = 'badge' + (urgent.some(a => a.level === 'act') ? ' act' : '');
+  $('adviceCount').title = urgent.length ? `${urgent.length} to act on or watch` : '';
   const w = s.windows;
   $('adviceBasis').textContent = w ? `Based on the last ${minutes(w.day_s)}${s.mode === 'proxy' ? ' of proxy mode' : ''}` : '';
   // Buttons that are being pressed would be lost when drawn again.
   if (!document.activeElement || !document.activeElement.closest('#advice')) {
-    $('advice').innerHTML = advice.length ? advice.map(a => adviceCard(a, s, canControl)).join('')
+    $('advice').innerHTML = advice.length ? adviceGroups(advice).map(g => adviceCard(g, s, canControl)).join('')
+      : w && w.day_s < 3600 ? `<p class="muted">No advice yet: this node has measured for ${minutes(w.day_s)}. Advice that rests on a rate waits for 30 frames of a device.</p>`
       : '<p class="muted">No advice: nothing stands out in what this node measured.</p>';
   }
-  $('checks').innerHTML = checks(s).map(x => `<li>${escapeHtml(x)}</li>`).join('');
+  $('checks').innerHTML = checks(s).map(([ok, x]) =>
+    `<li class="${ok === false ? 'fail' : ok === null ? 'wait' : ''}">${escapeHtml(x)}</li>`).join('');
 }
 
 // ---------------------------------------------------------------- Devices
@@ -527,11 +609,11 @@ function deviceRow(d, canControl, canName, valveNode, level) {
   const perHour = d.kind === 'bridge' || windowKey === 'total' || hours < 0.25 ? '-' : Math.round(c[C.up] / hours);
   const handled = d.proxied_uplinks + d.proxied_downlinks + (d.handed_uplinks || 0) + (d.handed_downlinks || 0);
   return `<tr>
-    <td>${level ? `<span class="dot ${level}" title="Has advice: see Overview"></span>` : ''}</td>
-    <td>${d.name ? `<strong>${escapeHtml(d.name)}</strong><br>` : ''}<span class="mono">${escapeHtml(d.device)}</span>
+    <td>${level ? `<span class="dot ${level}" role="img" aria-label="Has advice (${LEVEL[level]})" title="Has advice: see Overview"></span>` : ''}${d.name ? `<strong>${escapeHtml(d.name)}</strong><br>` : ''}<span class="mono">${escapeHtml(d.device)}</span>
       ${d.kind === 'bridge' ? '' : nameButton(d, canName)}</td>
+    <td>${proxy}</td>
     <td class="${rssiClass(d.rssi_dbm)}" title="LQI ${text(d.lqi)}">${text(d.rssi_dbm, ' dBm')}</td>
-    <td>${text(d.seconds_since_seen, ' s')}</td>
+    <td>${ago(d.seconds_since_seen)}</td>
     ${rateCell(c[C.upAcked], c[C.upUnacked])}${rateCell(c[C.downAcked], c[C.downUnacked], downlinkBelow(c))}
     <td${fromPeer}>${c[C.retries]}</td>
     <td>${perHour}</td>
@@ -539,8 +621,7 @@ function deviceRow(d, canControl, canName, valveNode, level) {
     <td>${handled}</td>
     <td class="${d.delivery_failures ? 'bad' : ''}">${d.delivery_failures}</td>
     ${valveNode ? `<td>${text(d.already_answered)}</td>` : ''}
-    <td>${airtime(d.airtime_s)}</td>
-    <td>${proxy}</td></tr>`;
+    <td>${airtime(d.airtime_s)}</td></tr>`;
 }
 
 function minutes(seconds) {
@@ -550,9 +631,11 @@ function minutes(seconds) {
 function renderWindow(s) {
   for (const button of document.querySelectorAll('#windowPicker button')) {
     button.classList.toggle('active', button.dataset.window === windowKey);
+    button.setAttribute('aria-pressed', button.dataset.window === windowKey);
   }
   for (const button of document.querySelectorAll('#filter button')) {
     button.classList.toggle('active', button.dataset.filter === filter);
+    button.setAttribute('aria-pressed', button.dataset.filter === filter);
   }
   const w = s.windows, shared = s.pair && s.pair.peer_alive ? ' Answers heard by either node count.' : '';
   if (!w) {
@@ -599,7 +682,7 @@ function renderDevices(s, canControl, unlocked) {
   $('rareButton').hidden = hidden === 0;
   $('rareButton').textContent = showRare ? 'Hide rarely heard devices' : `Show ${hidden} rarely heard ${hidden === 1 ? 'device' : 'devices'}`;
   $('devices').innerHTML = shown.length ? shown.map(d => deviceRow(d, canControl, unlocked, valveNode, levels[d.device])).join('')
-    : `<tr><td colspan="14" class="muted">${filter === 'all' ? 'No devices heard yet.' : 'No devices match.'}</td></tr>`;
+    : `<tr><td colspan="13" class="muted">${filter === 'all' ? 'No devices heard yet.' : 'No devices match.'}</td></tr>`;
 }
 
 function frameRow(f) {
@@ -614,7 +697,8 @@ function renderRadio(s, unlocked) {
   const r = s.radio, survey = s.survey;
   const memory = s.memory && s.memory.free ? `, ${Math.round(s.memory.free / 1024)} kB free (lowest ${Math.round(s.memory.min_free / 1024)} kB)` : '';
   $('radioState').textContent = r.found
-    ? `CC1101 version ${r.version}, channel ${r.channel}, trim ${r.fsctrl0}, firmware ${s.firmware}${memory}`
+    ? `CC1101 version ${r.version}, channel ${r.channel} (${(r.carrier_khz / 1000).toFixed(3)} MHz), trim ${r.fsctrl0}, firmware ${s.firmware}${memory}.`
+      + (r.transmit_allowed === false ? ' Outside 868.0-868.6 MHz: proxy mode stays off here. Pick channel 25-27.' : '')
     : `No CC1101 found. Check the wiring. Firmware ${s.firmware}${memory}.`;
   const running = survey && survey.running, best = survey && survey.best;
   $('surveyButton').disabled = !unlocked || running || !r.found || s.mode === 'proxy';
@@ -628,6 +712,8 @@ function renderRadio(s, unlocked) {
   $('surveyTable').hidden = results.length === 0;
   $('survey').innerHTML = results.map(x =>
     `<tr><td>${x.channel}</td><td>${x.fsctrl0}</td><td>${x.frames}</td><td>${x.crc_ok}</td></tr>`).join('');
+  // While it runs, what to do now is the line that matters.
+  $('surveyState').className = running ? 'note' : 'muted';
 }
 
 function renderPair(s) {
@@ -637,19 +723,21 @@ function renderPair(s) {
   $('otherNode').hidden = !peer;
   if (peer) {
     $('otherNode').href = `http://tado-gado-${peer.slice(-4)}.local/`;
-    $('otherNode').textContent = `Other node: tado-gado-${peer.slice(-4)}`;
+    $('otherNode').textContent = `Other node: tado-gado-${peer.slice(-4)}${s.pair.peer_alive ? '' : ' (no answer)'}`;
   }
   if (!s.pair) return;
   const p = s.pair, signal = value => value === null ? 'does not hear the bridge' : `hears the bridge at ${value} dBm`;
   const roles = { bridge: 'This node is the bridge node.', valve: 'This node is the valve node.' };
-  $('pairState').textContent = !p.peer ? 'No second node found. Give it the same admin token, on the same network.'
-    : !p.peer_alive ? `Lost contact with node ${p.peer}.`
-    : `Node ${p.peer} ${signal(p.peer_bridge_rssi)}. This node ${signal(p.own_bridge_rssi)}. `
-      + (roles[s.role] || 'At least one node must hear the bridge before roles can be chosen.')
-      + ' The two share the names of the devices, and the answers each of them hears.'
-      + (s.role === 'valve' && s.peer_answer_rssi_dbm !== null && s.peer_answer_rssi_dbm !== undefined
-        ? ` This node hears the other one answer the bridge at ${s.peer_answer_rssi_dbm} dBm.` : '')
-      + ` Messages rejected: ${p.rejected}. Restarts of the other node seen: ${p.peer_restarts}.`;
+  // One fact a line, so they can be found again at a glance.
+  const lines = !p.peer ? ['No second node found. Give it the same admin token, on the same network.']
+    : !p.peer_alive ? [`Lost contact with node ${p.peer}.`]
+    : [roles[s.role] || 'At least one node must hear the bridge before roles can be chosen.',
+       `This node ${signal(p.own_bridge_rssi)}. Node ${p.peer} ${signal(p.peer_bridge_rssi)}.`,
+       ...(s.role === 'valve' && s.peer_answer_rssi_dbm !== null && s.peer_answer_rssi_dbm !== undefined
+         ? [`This node hears the other one answer the bridge at ${s.peer_answer_rssi_dbm} dBm.`] : []),
+       'The two share the names of the devices, and the answers each of them hears.',
+       `Messages rejected: ${p.rejected}. Restarts of the other node seen: ${p.peer_restarts}.`];
+  $('pairState').innerHTML = lines.map(escapeHtml).join('<br>');
 }
 
 // Only the bridge can make a valve show Hello, so the search needs no transmitter:
@@ -756,15 +844,18 @@ async function install() {
 
 function render(s) {
   state = s;
-  const unlocked = !s.read_only && $('token').value !== '';
+  // Numbers that are no longer fresh change nothing.
+  const unlocked = !s.read_only && $('token').value !== '' && !stale;
   const c = s.counters, canControl = unlocked && s.proxy_available !== false;
   renderRadio(s, unlocked);
   renderUpdate(s, unlocked);
   $('modeButton').hidden = s.proxy_available === false;
   const nodeMode = s.node_mode || s.mode;
   renderPair(s);
-  $('mode').textContent = nodeMode;
-  $('mode').className = 'pill ' + (nodeMode === 'monitor' ? 'monitor' : nodeMode === 'waiting' ? 'stale' : 'proxy');
+  // The pill says whether the node transmits; the line below it says its role.
+  $('mode').textContent = s.mode !== 'proxy' ? 'monitor' : nodeMode === 'waiting' ? 'proxy, waiting' : 'proxy';
+  $('mode').className = 'pill ' + (s.mode !== 'proxy' ? 'monitor' : nodeMode === 'waiting' ? 'waiting' : 'proxy');
+  $('mode').title = nodeMode === 'waiting' ? 'Proxy mode is switched on, but the node is not proxying yet' : '';
   $('role').textContent = `role: ${s.role} · bridge: ${s.bridge || 'not found yet'} · firmware ${s.firmware}`;
   $('uptime').textContent = duration(s.uptime_seconds);
   $('rx').textContent = c.frames_rx.toLocaleString();
@@ -785,7 +876,9 @@ function render(s) {
   renderDevices(s, canControl, unlocked);
   renderFind(s, unlocked);
   $('frames').innerHTML = s.recent_frames.slice(0, 25).map(frameRow).join('');
-  $('modeButton').disabled = !canControl;
+  const outOfBand = s.radio && s.radio.transmit_allowed === false;
+  $('modeButton').disabled = !canControl || (s.mode !== 'proxy' && outOfBand);
+  $('modeButton').title = outOfBand ? 'The radio is tuned outside 868.0-868.6 MHz, where the proxy may not send.' : '';
   $('modeButton').textContent = s.mode === 'proxy' ? 'Switch to monitor' : 'Switch to proxy';
   $('modeButton').className = s.mode === 'proxy' ? 'on' : '';
   const readOnly = s.read_only
@@ -798,12 +891,34 @@ function render(s) {
   }
 }
 
+// The time of the last status that arrived. Older than STALE_SECONDS, the page says so,
+// greys out, and offers no actions: what it shows may no longer be true.
+const STALE_SECONDS = 7;
+let lastStatus = 0, stale = false;
+
+function checkStale() {
+  const age = (Date.now() - lastStatus) / 1000, now = age > STALE_SECONDS;
+  $('stale').textContent = !now ? '' : state
+    ? `No answer from the node for ${ago(age)}. These are the last numbers it sent.`
+    : 'No answer from the node yet. It is asked again every 2 s.';
+  document.body.classList.toggle('stale', now && state !== null);
+  if (now !== stale) {
+    stale = now;
+    if (state) render(state);
+  }
+}
+
 async function refresh() {
   try {
-    const response = await fetch('/api/status');
+    const response = await fetch('/api/status', { signal: AbortSignal.timeout(5000) });
     if (!response.ok) throw new Error(response.status);
-    render(await response.json());
+    const s = await response.json();
+    lastStatus = Date.now();
+    stale = false;
+    render(s);
+    checkStale();
   } catch (error) {
+    checkStale();
     $('mode').textContent = 'no connection';
     $('mode').className = 'pill stale';
   }
@@ -811,18 +926,27 @@ async function refresh() {
 
 async function post(path, body) {
   $('error').textContent = '';
-  const response = await fetch(path, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json', 'X-Admin-Token': $('token').value},
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) $('error').textContent = await response.text();
+  try {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Admin-Token': $('token').value},
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) $('error').textContent = await response.text();
+  } catch (error) {
+    $('error').textContent = 'The node did not answer. Check the connection, then look whether the change was made.';
+  }
   setTimeout(refresh, 300);
 }
 
 function setProxy(device, value) {
   if (value === 'auto' || value === 'retry' || value === 'never') post('/api/proxy', {device, control: value === 'never' ? 'never' : 'auto'});
   else post('/api/proxy', {device, enabled: value !== 'off', direction: value === 'off' ? 'both' : value});
+}
+
+function confirmProxy(device, value) {
+  const choice = {auto: 'Auto', retry: 'Auto: try again', never: 'Never'}[value] || DIRECTION[value];
+  return confirm(`Set the proxy of ${label(device).replace(/&#\d+;/g, '')} to "${choice}"?`);
 }
 
 function rename(button) {
@@ -834,21 +958,25 @@ function showTab() {
   const known = ['overview', 'devices', 'pair', 'frames', 'settings'];
   const tab = known.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
   for (const section of document.querySelectorAll('section[data-tab]')) section.classList.toggle('shown', section.dataset.tab === tab);
-  for (const link of document.querySelectorAll('#tabs a')) link.classList.toggle('active', link.getAttribute('href') === '#' + tab);
+  for (const link of document.querySelectorAll('#tabs a')) {
+    const active = link.getAttribute('href') === '#' + tab;
+    link.classList.toggle('active', active);
+    if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+  }
 }
 
 $('advice').addEventListener('click', event => {
   const go = event.target.closest('[data-goto]');
   if (go) {
     if (go.dataset.goto === 'devices') filter = 'advice';
-    location.hash = go.dataset.goto;
+    openTab(go.dataset.goto);
     if (state) render(state);
     return;
   }
   const set = event.target.closest('[data-advice-set]');
   if (!set) return;
   const device = set.dataset.adviceDevice, value = set.dataset.adviceSet;
-  if (confirm(`Set the proxy of ${label(device).replace(/&#\d+;/g, '')} to ${DIRECTION[value]}?`)) setProxy(device, value);
+  if (confirmProxy(device, value)) setProxy(device, value);
 });
 $('devices').addEventListener('click', event => {
   const naming = event.target.closest('button[data-rename]');
@@ -857,9 +985,10 @@ $('devices').addEventListener('click', event => {
 $('devices').addEventListener('change', event => {
   const select = event.target.closest('select[data-device]');
   if (!select) return;
-  const value = select.value;
+  const value = select.value, ok = confirmProxy(select.dataset.device, value);
+  if (!ok) select.value = select.dataset.value;
   select.blur();
-  setProxy(select.dataset.device, value);
+  if (ok) setProxy(select.dataset.device, value);
 });
 $('windowPicker').addEventListener('click', event => {
   const button = event.target.closest('button[data-window]');
@@ -901,19 +1030,35 @@ $('autoButton').addEventListener('click', () => {
 $('surveyButton').addEventListener('click', () => post('/api/survey', {}));
 $('applyButton').addEventListener('click', () => {
   const best = state.survey.best;
-  post('/api/radio', {channel: best.channel, fsctrl0: best.fsctrl0});
+  if (confirm(`Tune the radio to channel ${best.channel}, trim ${best.fsctrl0}?`)) post('/api/radio', {channel: best.channel, fsctrl0: best.fsctrl0});
 });
 $('updateFile').addEventListener('change', () => {
   $('updateState').textContent = '';
   if (state) render(state);
 });
 $('updateButton').addEventListener('click', install);
-$('token').addEventListener('input', () => { if (state) render(state); });
+$('token').addEventListener('input', () => { $('error').textContent = ''; if (state) render(state); });
+// A tab opens at its top. Left to the browser, #devices and #frames would scroll to the
+// tables of the same name.
+function openTab(tab) {
+  history.pushState(null, '', '#' + tab);
+  showTab();
+  scrollTo(0, 0);
+}
+$('tabs').addEventListener('click', event => {
+  const link = event.target.closest('a');
+  if (!link) return;
+  event.preventDefault();
+  openTab(link.hash.slice(1));
+});
 window.addEventListener('hashchange', showTab);
 
 showTab();
+// The column help of the device table, readable without a mouse to hover with.
+$('columnHelp').innerHTML = [...document.querySelectorAll('#devicesHead th[title]')]
+  .map(th => `<dt>${th.textContent}</dt><dd>${th.title}</dd>`).join('');
 refresh();
-setInterval(refresh, 2000);
+setInterval(() => { checkStale(); refresh(); }, 2000);
 </script>
 </body>
 </html>
