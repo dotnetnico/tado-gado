@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "advice.h"
+#include "auto_proxy.h"
 #include "band.h"
 #include "dedup.h"
 #include "frames.h"
@@ -2191,12 +2192,26 @@ void test_worst_case_status_with_everything_fits_the_firmware_buffer() {
   pair.peerRssi = -123.5f;
   pair.peerRestarts = 4000000000;
   pair.rejected = 4000000000;
+  // Auto proxy on, with a full log of its widest decisions.
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  for (size_t i = 0; i < kAutoLogSize; i++) {
+    AutoDecision decision = {};
+    std::memcpy(decision.device, kFar, kPrefixLen);
+    decision.reason = AutoReason::MissesBridge;
+    decision.direction = ProxyDirection::ToValve;
+    decision.rate = 1.0f;
+    decision.frames = 4000000000;
+    autoProxy.record(decision);
+  }
   StatusInput input = {};
   input.monitor = &monitor;
   input.engine = &engine;
   input.survey = &survey;
   input.names = &names;
   input.pair = &pair;
+  input.autoProxy = &autoProxy;
+  input.autoDeciding = true;
   input.radio = {true, 0x14, 26, -13, 4000000000, 4000000000};
   input.firmware = "123.456.789";
   input.variant = "esp32s3octal";
@@ -2207,6 +2222,7 @@ void test_worst_case_status_with_everything_fits_the_firmware_buffer() {
   TEST_ASSERT_TRUE(writeStatusJson(input, buffer, sizeof(buffer)));
   TEST_ASSERT_NOT_NULL(std::strstr(buffer, "\"already_answered\":4000000000"));
   TEST_ASSERT_NOT_NULL(std::strstr(buffer, "\"peer_answer_rssi_dbm\":-50.5"));
+  TEST_ASSERT_NOT_NULL(std::strstr(buffer, "\"frames\":4000000000,\"age_s\":4000000000.0}]}"));
   TEST_ASSERT_LESS_THAN_size_t(kStatusJsonCapacity * 95 / 100, std::strlen(buffer));  // Some room to spare.
 }
 
@@ -2629,6 +2645,721 @@ void test_status_lists_the_advice_and_the_baseline() {
   }
 }
 
+// Auto proxy ------------------------------------------------------------------
+
+const uint64_t kHour = 60 * kMinute;
+const uint8_t kThird[kPrefixLen] = {0xA0, 0x00, 0x00, 0x00, 0x06};
+
+// `count` exchanges of `device` over `spanUs` from `fromUs`, the first `acked` answered,
+// with sequence numbers from `seq`.
+void traffic(LinkMonitor& monitor, const uint8_t* device, int count, int acked, uint64_t fromUs, uint64_t spanUs,
+             uint8_t seq, bool uplink = false) {
+  for (int i = 0; i < count; i++) {
+    exchange(monitor, device, static_cast<uint8_t>(seq + i), fromUs + spanUs * i / count, uplink, i < acked);
+  }
+}
+
+// The same for several devices at once, so time only moves forward. Each has its own answered count.
+void trafficOf(LinkMonitor& monitor, std::initializer_list<std::pair<const uint8_t*, int>> devices, int count,
+               uint64_t fromUs, uint64_t spanUs) {
+  for (int i = 0; i < count; i++) {
+    uint64_t at = fromUs + spanUs * i / count;
+    for (const auto& [device, acked] : devices) {
+      exchange(monitor, device, static_cast<uint8_t>(i), at, false, i < acked);
+      at += 1000000;
+    }
+  }
+}
+
+// kFar answers 10 of 40 frames of the bridge, over the first two hours.
+void farMissesTheBridge(LinkMonitor& monitor) {
+  monitor.setBridge(kBridge);
+  traffic(monitor, kFar, 40, 10, kMinute, 2 * kHour, 0);
+}
+
+// Evaluates every ten minutes from `fromUs` until auto changes the list, at most `tries`
+// times. Returns the time of the change, or 0.
+uint64_t evaluateUntilChange(AutoProxy& autoProxy, LinkMonitor& monitor, uint64_t fromUs, int tries,
+                             AutoDecision& decision, const ProxyEngine* engine = nullptr) {
+  for (int i = 0; i < tries; i++) {
+    const uint64_t at = fromUs + i * kAutoEvalUs;
+    if (autoProxy.evaluate(monitor, engine, true, at, decision)) {
+      return at;
+    }
+  }
+  return 0;
+}
+
+void test_auto_proxy_is_off_until_turned_on() {
+  LinkMonitor monitor;
+  farMissesTheBridge(monitor);
+  AutoProxy autoProxy;
+  TEST_ASSERT_FALSE(autoProxy.enabled());
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, 2 * kHour, 30, decision));
+  TEST_ASSERT_FALSE(monitor.isProxied(kFar));
+  TEST_ASSERT_EQUAL_size_t(0, autoProxy.logCount());
+}
+
+void test_auto_proxy_adds_a_valve_that_misses_the_bridge_after_three_evaluations() {
+  LinkMonitor monitor;
+  farMissesTheBridge(monitor);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t start = 2 * kHour + 5 * kMinute;
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start, decision));
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start + 5 * kMinute, decision));  // Not due.
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start + kAutoEvalUs, decision));
+  TEST_ASSERT_FALSE(monitor.isProxied(kFar));
+  TEST_ASSERT_TRUE(autoProxy.evaluate(monitor, nullptr, true, start + 2 * kAutoEvalUs, decision));
+  TEST_ASSERT_EQUAL_MEMORY(kFar, decision.device, kPrefixLen);
+  TEST_ASSERT_TRUE(decision.added);
+  TEST_ASSERT_TRUE(decision.reason == AutoReason::MissesBridge);
+  TEST_ASSERT_TRUE(decision.direction == ProxyDirection::ToValve);
+  TEST_ASSERT_EQUAL_FLOAT(0.25f, decision.rate);
+  TEST_ASSERT_EQUAL_UINT32(40, decision.frames);
+  // Only the bridge's frames go through the proxy: the bridge hears the valve itself.
+  TEST_ASSERT_TRUE(monitor.proxiesDownlink(kFar));
+  TEST_ASSERT_FALSE(monitor.proxiesUplink(kFar));
+  TEST_ASSERT_TRUE(autoProxy.autoAdded(kFar));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Auto);
+  TEST_ASSERT_EQUAL_size_t(1, autoProxy.logCount());
+  TEST_ASSERT_EQUAL_MEMORY(kFar, autoProxy.log(0).device, kPrefixLen);
+}
+
+void test_auto_proxy_adds_toward_the_bridge_a_valve_the_bridge_misses() {
+  LinkMonitor monitor;
+  monitor.setBridge(kBridge);
+  traffic(monitor, kFar, 40, 12, kMinute, 2 * kHour, 0, true);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  TEST_ASSERT_NOT_EQUAL(0, evaluateUntilChange(autoProxy, monitor, 2 * kHour + kMinute, 3, decision));
+  TEST_ASSERT_TRUE(decision.reason == AutoReason::BridgeMisses);
+  TEST_ASSERT_TRUE(decision.direction == ProxyDirection::ToBridge);
+  TEST_ASSERT_EQUAL_FLOAT(0.3f, decision.rate);
+  TEST_ASSERT_TRUE(monitor.proxiesUplink(kFar));
+  TEST_ASSERT_FALSE(monitor.proxiesDownlink(kFar));
+}
+
+void test_auto_proxy_waits_for_two_hours_of_measurement() {
+  LinkMonitor monitor;
+  monitor.setBridge(kBridge);
+  traffic(monitor, kFar, 40, 10, kMinute, 30 * kMinute, 0);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  // The advice is there after half an hour, but the window is too short until two hours.
+  TEST_ASSERT_EQUAL_UINT64(kAutoMinWindowUs + 2 * kAutoEvalUs,
+                           evaluateUntilChange(autoProxy, monitor, 40 * kMinute, 30, decision));
+}
+
+void test_auto_proxy_leaves_good_valves_and_the_bridge_alone() {
+  LinkMonitor monitor;
+  monitor.setBridge(kBridge);
+  trafficOf(monitor, {{kFar, 40}, {kOther, 34}}, 40, kMinute, 2 * kHour);  // kOther 85%: only worth watching.
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, 2 * kHour + kMinute, 20, decision));
+  TEST_ASSERT_EQUAL_size_t(0, monitor.proxiedCount());
+}
+
+void test_auto_proxy_does_not_flap_on_a_link_near_the_threshold() {
+  LinkMonitor monitor;
+  monitor.setBridge(kBridge);
+  traffic(monitor, kFar, 40, 28, kMinute, 2 * kHour, 0);  // 70%
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t start = 2 * kHour + kMinute;
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start, decision));
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start + kAutoEvalUs, decision));
+  traffic(monitor, kFar, 20, 20, start + kAutoEvalUs + kMinute, 5 * kMinute, 100);  // 80%: no advice.
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start + 2 * kAutoEvalUs, decision));
+  traffic(monitor, kFar, 10, 0, start + 2 * kAutoEvalUs + kMinute, 5 * kMinute, 150);  // 69%: advice again.
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start + 3 * kAutoEvalUs, decision));
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start + 4 * kAutoEvalUs, decision));
+  TEST_ASSERT_TRUE(autoProxy.evaluate(monitor, nullptr, true, start + 5 * kAutoEvalUs, decision));
+}
+
+void test_auto_proxy_changes_the_list_once_per_half_hour_worst_first() {
+  LinkMonitor monitor;
+  monitor.setBridge(kBridge);
+  trafficOf(monitor, {{kFar, 10}, {kOther, 20}}, 40, kMinute, 2 * kHour);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t first = evaluateUntilChange(autoProxy, monitor, 2 * kHour + kMinute, 3, decision);
+  TEST_ASSERT_NOT_EQUAL(0, first);
+  TEST_ASSERT_EQUAL_MEMORY(kFar, decision.device, kPrefixLen);
+  TEST_ASSERT_FALSE(monitor.isProxied(kOther));
+  const uint64_t second = evaluateUntilChange(autoProxy, monitor, first + kAutoEvalUs, 10, decision);
+  TEST_ASSERT_EQUAL_UINT64(first + kAutoChangeGapUs, second);
+  TEST_ASSERT_EQUAL_MEMORY(kOther, decision.device, kPrefixLen);
+  TEST_ASSERT_EQUAL_size_t(2, autoProxy.logCount());
+  TEST_ASSERT_EQUAL_MEMORY(kOther, autoProxy.log(0).device, kPrefixLen);  // Newest first.
+  TEST_ASSERT_EQUAL_MEMORY(kFar, autoProxy.log(1).device, kPrefixLen);
+}
+
+void test_auto_proxy_keeps_to_the_limit_of_the_list() {
+  LinkMonitor monitor;
+  farMissesTheBridge(monitor);
+  for (size_t i = 0; i < kMaxProxied; i++) {
+    const uint8_t prefix[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(i)};
+    TEST_ASSERT_TRUE(monitor.setProxied(prefix, true));
+  }
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, 2 * kHour + kMinute, 10, decision));
+  TEST_ASSERT_FALSE(monitor.isProxied(kFar));
+}
+
+void test_auto_proxy_adds_nothing_while_the_budget_runs_low() {
+  FakePort port;
+  LinkMonitor monitor;
+  ProxyEngine engine(port, monitor);
+  farMissesTheBridge(monitor);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t start = 2 * kHour + kMinute;
+  engine.duty().record(DutyCycleLimiter::kBudgetUs * 3 / 4, start);
+  for (int i = 0; i < 5; i++) {
+    TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, &engine, true, start + i * kAutoEvalUs, decision));
+  }
+  // Spent an hour later: the device has waited long enough.
+  TEST_ASSERT_EQUAL_UINT64(start + 7 * kAutoEvalUs,
+                           evaluateUntilChange(autoProxy, monitor, start + 5 * kAutoEvalUs, 5, decision, &engine));
+}
+
+void test_auto_proxy_obeys_never_and_always() {
+  LinkMonitor monitor;
+  farMissesTheBridge(monitor);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Never));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Never);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, 2 * kHour + kMinute, 20, decision));
+  TEST_ASSERT_FALSE(monitor.isProxied(kFar));
+
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Always, ProxyDirection::Both));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Always);
+  TEST_ASSERT_FALSE(autoProxy.autoAdded(kFar));
+  TEST_ASSERT_TRUE(monitor.proxiesUplink(kFar) && monitor.proxiesDownlink(kFar));
+  // A device the user put on the list is always proxied, however well it does.
+  traffic(monitor, kFar, 200, 200, 5 * kHour, 3 * kHour, 0);
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, 12 * kHour, 30, decision));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Never));
+  TEST_ASSERT_FALSE(monitor.isProxied(kFar));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Never);
+}
+
+void test_auto_proxy_takes_over_a_device_the_user_hands_it() {
+  LinkMonitor monitor;
+  monitor.setBridge(kBridge);
+  monitor.setProxied(kFar, true, ProxyDirection::ToValve);  // As the user set it before.
+  AutoProxy autoProxy;
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Always);
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Auto));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));  // Kept as it is, now auto's.
+  TEST_ASSERT_TRUE(autoProxy.autoAdded(kFar));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Auto);
+  monitor.setProxied(kFar, false);  // The user takes it off through the old interface.
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Auto);
+}
+
+void test_auto_proxy_waits_where_another_node_decides() {
+  LinkMonitor monitor;
+  farMissesTheBridge(monitor);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t start = 2 * kHour + kMinute;
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start, decision));
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, true, start + kAutoEvalUs, decision));
+  TEST_ASSERT_FALSE(autoProxy.evaluate(monitor, nullptr, false, start + 2 * kAutoEvalUs, decision));
+  // Deciding again, it counts from the start.
+  TEST_ASSERT_EQUAL_UINT64(start + 5 * kAutoEvalUs,
+                           evaluateUntilChange(autoProxy, monitor, start + 3 * kAutoEvalUs, 5, decision));
+}
+
+void test_turning_auto_proxy_off_keeps_the_list() {
+  LinkMonitor monitor;
+  farMissesTheBridge(monitor);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  TEST_ASSERT_NOT_EQUAL(0, evaluateUntilChange(autoProxy, monitor, 2 * kHour + kMinute, 3, decision));
+  autoProxy.setEnabled(false);
+  traffic(monitor, kFar, 200, 200, 3 * kHour, 3 * kHour, 0);
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, 12 * kHour, 30, decision));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+  TEST_ASSERT_TRUE(autoProxy.autoAdded(kFar));
+}
+
+void test_auto_proxy_removes_a_valve_whose_link_recovered_and_waits_a_day() {
+  LinkMonitor monitor;
+  farMissesTheBridge(monitor);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t added = evaluateUntilChange(autoProxy, monitor, 2 * kHour + kMinute, 3, decision);
+  TEST_ASSERT_NOT_EQUAL(0, added);
+  // The user ran the proxy and went back to monitor: the valve now does well by itself.
+  monitor.resetWindows(added + 10 * kMinute);
+  traffic(monitor, kFar, 40, 40, added + 11 * kMinute, 2 * kHour, 100);
+  // Not before it has been on the list for six hours.
+  TEST_ASSERT_EQUAL_UINT64(added + kAutoHoldUs + 2 * kAutoEvalUs,
+                           evaluateUntilChange(autoProxy, monitor, added + 3 * kAutoEvalUs, 60, decision));
+  const uint64_t removed = added + kAutoHoldUs + 2 * kAutoEvalUs;
+  TEST_ASSERT_FALSE(decision.added);
+  TEST_ASSERT_TRUE(decision.reason == AutoReason::Recovered);
+  TEST_ASSERT_TRUE(decision.direction == ProxyDirection::ToValve);
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, decision.rate);
+  TEST_ASSERT_EQUAL_UINT32(40, decision.frames);
+  TEST_ASSERT_FALSE(monitor.isProxied(kFar));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Auto);
+
+  // Bad again at once: it stays off for a day, also when the other node sends its settings.
+  traffic(monitor, kFar, 200, 0, removed + kMinute, 20 * kHour, 0);
+  uint8_t state[kAutoStateMax];
+  TEST_ASSERT_TRUE(autoProxy.load(state, autoProxy.save(state), removed + 5 * kMinute));
+  const uint64_t again = evaluateUntilChange(autoProxy, monitor, removed + kAutoEvalUs, 160, decision);
+  TEST_ASSERT_EQUAL_UINT64(removed + kAutoCooldownUs + 2 * kAutoEvalUs, again);
+  TEST_ASSERT_TRUE(decision.added);
+}
+
+void test_auto_proxy_cannot_see_a_recovery_while_it_proxies() {
+  FakePort port;
+  LinkMonitor monitor;
+  ProxyEngine engine(port, monitor);
+  monitor.setBridge(kBridge);
+  monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  autoProxy.setControl(monitor, kFar, ProxyControl::Auto);
+  port.clock = kMinute;
+  engine.setProxyMode(true);
+  traffic(monitor, kFar, 40, 40, 2 * kMinute, 2 * kHour, 0);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, 7 * kHour, 20, decision, &engine));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+}
+
+void test_auto_proxy_removes_a_valve_the_proxy_does_not_help_and_leaves_it_off() {
+  FakePort port;
+  LinkMonitor monitor;
+  ProxyEngine engine(port, monitor);
+  startValveNode(monitor, engine, port, -60.0f);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Auto));
+  // kOther the user proxies: the same numbers, but it stays.
+  monitor.setProxied(kOther, true, ProxyDirection::ToValve);
+  exchange(monitor, kOther, 77, port.clock, true, false);
+  monitor.mutableLink(kOther)->rssiDbm = -60.0f;
+  for (const uint8_t* device : {kFar, kOther}) {
+    DeviceLink& link = *monitor.mutableLink(device);
+    link.handedDownlinks = 40;
+    link.alreadyAnswered = 12;
+  }
+  AutoDecision decision = {};
+  const uint64_t removed = evaluateUntilChange(autoProxy, monitor, port.clock, 3, decision, &engine);
+  TEST_ASSERT_EQUAL_UINT64(port.clock + 2 * kAutoEvalUs, removed);
+  TEST_ASSERT_EQUAL_MEMORY(kFar, decision.device, kPrefixLen);
+  TEST_ASSERT_TRUE(decision.reason == AutoReason::Unneeded);
+  TEST_ASSERT_EQUAL_FLOAT(0.3f, decision.rate);
+  TEST_ASSERT_EQUAL_UINT32(40, decision.frames);
+  TEST_ASSERT_FALSE(monitor.isProxied(kFar));
+  TEST_ASSERT_TRUE(monitor.isProxied(kOther));
+  TEST_ASSERT_TRUE(autoProxy.rejected(kFar));
+
+  // It misses the bridge again, but auto leaves it off until the user hands it back.
+  traffic(monitor, kFar, 40, 0, removed + kMinute, 2 * kHour, 100);
+  TEST_ASSERT_EQUAL_UINT64(
+      0, evaluateUntilChange(autoProxy, monitor, removed + 2 * kHour + 2 * kMinute, 30, decision, &engine));
+  TEST_ASSERT_TRUE(monitor.isProxied(kOther));
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Auto));
+  TEST_ASSERT_FALSE(autoProxy.rejected(kFar));
+  TEST_ASSERT_NOT_EQUAL(0, evaluateUntilChange(autoProxy, monitor, removed + 8 * kHour, 3, decision, &engine));
+  TEST_ASSERT_TRUE(decision.added);
+}
+
+void test_auto_proxy_removes_its_largest_spender_when_the_budget_runs_out() {
+  FakePort port;
+  LinkMonitor monitor;
+  ProxyEngine engine(port, monitor);
+  monitor.setBridge(kBridge);
+  const uint64_t start = 3 * kHour;
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  trafficOf(monitor, {{kFar, 40}, {kOther, 40}, {kThird, 40}}, 40, kMinute, 2 * kHour);
+  for (const uint8_t* device : {kFar, kOther, kThird}) {
+    monitor.setProxied(device, true, ProxyDirection::ToValve);
+  }
+  autoProxy.setControl(monitor, kFar, ProxyControl::Auto);
+  autoProxy.setControl(monitor, kOther, ProxyControl::Auto);
+  monitor.mutableLink(kFar)->airtime.record(2000000, start);
+  monitor.mutableLink(kOther)->airtime.record(9000000, start);
+  monitor.mutableLink(kThird)->airtime.record(20000000, start);  // The user's: it stays.
+  engine.duty().record(DutyCycleLimiter::kBudgetUs * 19 / 20, start);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(start + 2 * kAutoEvalUs,
+                           evaluateUntilChange(autoProxy, monitor, start, 3, decision, &engine));
+  TEST_ASSERT_EQUAL_MEMORY(kOther, decision.device, kPrefixLen);
+  TEST_ASSERT_TRUE(decision.reason == AutoReason::DutyHigh);
+  TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.95f, decision.rate);
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+  TEST_ASSERT_TRUE(monitor.isProxied(kThird));
+  TEST_ASSERT_FALSE(monitor.isProxied(kOther));
+}
+
+void test_auto_proxy_settings_survive_a_restart() {
+  LinkMonitor monitor;
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  autoProxy.setControl(monitor, kFar, ProxyControl::Auto);
+  autoProxy.setControl(monitor, kOther, ProxyControl::Never);
+  autoProxy.setControl(monitor, kThird, ProxyControl::Always, ProxyDirection::ToBridge);
+  uint8_t state[kAutoStateMax];
+  const size_t length = autoProxy.save(state);
+  TEST_ASSERT_EQUAL_size_t(kAutoHeaderLen + 3 * kAutoEntryLen, length);
+
+  AutoProxy restarted;
+  TEST_ASSERT_TRUE(restarted.load(state, length, 0));
+  TEST_ASSERT_TRUE(restarted.enabled());
+  TEST_ASSERT_TRUE(restarted.autoAdded(kFar));
+  TEST_ASSERT_TRUE(restarted.control(monitor, kFar) == ProxyControl::Auto);
+  TEST_ASSERT_TRUE(restarted.control(monitor, kOther) == ProxyControl::Never);
+  TEST_ASSERT_TRUE(restarted.control(monitor, kThird) == ProxyControl::Always);
+  // The list in flash was saved apart, and may be older: it follows the settings.
+  LinkMonitor older;
+  older.setProxied(kOther, true);
+  TEST_ASSERT_TRUE(restarted.reconcile(older));
+  TEST_ASSERT_FALSE(older.isProxied(kOther));
+  TEST_ASSERT_TRUE(older.isProxied(kFar) && !older.proxiesUplink(kFar));
+  TEST_ASSERT_TRUE(older.isProxied(kThird) && !older.proxiesDownlink(kThird));
+  TEST_ASSERT_FALSE(restarted.reconcile(older));
+
+  // Malformed data changes nothing.
+  AutoProxy fresh;
+  TEST_ASSERT_FALSE(fresh.load(state, length - 1, 0));
+  TEST_ASSERT_FALSE(fresh.load(state, 1, 0));
+  uint8_t bad[kAutoStateMax];
+  std::memcpy(bad, state, length);
+  bad[0] = 4;  // A bit this version does not know.
+  TEST_ASSERT_FALSE(fresh.load(bad, length, 0));
+  const size_t firstFlags = kAutoHeaderLen + kPrefixLen;
+  for (const uint8_t flags : {0x80, 0x03, 0x30}) {  // Unknown, two choices, unknown direction.
+    std::memcpy(bad, state, length);
+    bad[firstFlags] = flags;
+    TEST_ASSERT_FALSE(fresh.load(bad, length, 0));
+  }
+  std::memcpy(bad, state, length);
+  bad[3] = kAutoEntries + 1;
+  TEST_ASSERT_FALSE(fresh.load(bad, kAutoHeaderLen + (kAutoEntries + 1) * kAutoEntryLen, 0));
+  bool changed = true;
+  TEST_ASSERT_FALSE(fresh.merge(bad, length, true, 0, changed));
+  TEST_ASSERT_FALSE(changed);
+  TEST_ASSERT_FALSE(fresh.enabled());
+  TEST_ASSERT_FALSE(fresh.autoAdded(kFar));
+}
+
+void test_a_full_auto_table_refuses_another_choice() {
+  LinkMonitor monitor;
+  AutoProxy autoProxy;
+  for (size_t i = 0; i < kAutoEntries; i++) {
+    const uint8_t prefix[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(i)};
+    TEST_ASSERT_TRUE(autoProxy.setControl(monitor, prefix, ProxyControl::Never));
+  }
+  TEST_ASSERT_FALSE(autoProxy.setControl(monitor, kFar, ProxyControl::Never));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Auto);
+  uint8_t state[kAutoStateMax];
+  TEST_ASSERT_EQUAL_size_t(kAutoStateMax, autoProxy.save(state));
+}
+
+void test_only_the_valve_node_decides_auto_proxy() {
+  Node lone(3, 300);
+  TEST_ASSERT_TRUE(lone.pair.decidesAuto(lone.port.clock));  // On its own, it decides.
+  Node a(1, 100);
+  Node b(2, 200);
+  pairUp(a, b);
+  TEST_ASSERT_TRUE(a.pair.role() == Role::Bridge);
+  TEST_ASSERT_FALSE(a.pair.decidesAuto(a.port.clock));
+  TEST_ASSERT_TRUE(b.pair.decidesAuto(b.port.clock));
+  advance(a, b, 15000000, false);  // The link drops: neither decides until it is back.
+  TEST_ASSERT_FALSE(a.pair.decidesAuto(a.port.clock));
+  TEST_ASSERT_FALSE(b.pair.decidesAuto(b.port.clock));
+}
+
+void test_auto_settings_travel_to_the_other_node() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  pairUp(a, b);
+  b.pair.takeAutoChanged();
+  autoA.setEnabled(true);
+  autoA.setControl(a.monitor, kOther, ProxyControl::Never);
+  a.pair.syncAuto();
+  advance(a, b, 1000000);
+  TEST_ASSERT_TRUE(autoB.enabled());
+  TEST_ASSERT_TRUE(autoB.control(b.monitor, kOther) == ProxyControl::Never);
+  TEST_ASSERT_TRUE(b.pair.takeAutoChanged());
+  TEST_ASSERT_FALSE(b.pair.takeAutoChanged());
+}
+
+void test_the_valve_node_repeats_auto_settings_and_the_list() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  pairUp(a, b);
+  // b, the valve node, added a device, and the datagrams were lost.
+  autoB.setEnabled(true);
+  b.monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  autoB.setControl(b.monitor, kFar, ProxyControl::Auto);
+  advance(a, b, 61000000);
+  TEST_ASSERT_TRUE(autoA.enabled());
+  TEST_ASSERT_TRUE(a.monitor.isProxied(kFar));
+  TEST_ASSERT_TRUE(autoA.autoAdded(kFar));
+  TEST_ASSERT_TRUE(a.pair.takeAutoChanged());
+  TEST_ASSERT_TRUE(a.pair.takeProxiedChanged());
+}
+
+void test_a_lost_choice_on_the_bridge_node_is_not_undone() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  pairUp(a, b);
+  autoB.setEnabled(true);
+  b.monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  autoB.setControl(b.monitor, kFar, ProxyControl::Auto);
+  b.pair.syncAuto();
+  advance(a, b, 1000000);
+  TEST_ASSERT_TRUE(a.monitor.isProxied(kFar));
+  // On the bridge node the user wants kOther always and kFar never; the datagrams are lost.
+  autoA.setControl(a.monitor, kOther, ProxyControl::Always, ProxyDirection::ToValve);
+  autoA.setControl(a.monitor, kFar, ProxyControl::Never);
+  // Then each node's repeat reaches the other; the valve node's is older.
+  advance(a, b, 61000000);
+  for (Node* node : {&a, &b}) {
+    TEST_ASSERT_TRUE(node->monitor.isProxied(kOther));
+    TEST_ASSERT_FALSE(node->monitor.isProxied(kFar));
+  }
+  TEST_ASSERT_TRUE(autoA.control(a.monitor, kFar) == ProxyControl::Never);
+  TEST_ASSERT_TRUE(autoB.control(b.monitor, kFar) == ProxyControl::Never);
+  TEST_ASSERT_TRUE(autoB.control(b.monitor, kOther) == ProxyControl::Always);
+}
+
+void test_stale_settings_of_the_bridge_node_keep_the_valve_nodes_decisions() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  pairUp(a, b);
+  TEST_ASSERT_TRUE(b.pair.decidesAuto(b.port.clock));
+  // The valve node added kFar itself: no choice of the user, so no stamp.
+  const uint8_t added[] = {1, 0, 0, 1, 0xA0, 0, 0, 0, 2, 0x11, 0, 0};
+  TEST_ASSERT_TRUE(autoB.load(added, sizeof(added), b.port.clock));
+  autoB.reconcile(b.monitor);
+  b.pair.syncProxied();
+  b.pair.syncAuto();
+  advance(a, b, 1000000);
+  TEST_ASSERT_TRUE(autoA.autoAdded(kFar));
+  TEST_ASSERT_TRUE(a.monitor.isProxied(kFar));
+  // The valve node takes kFar off for the budget; the news is lost.
+  const uint64_t start = b.port.clock;
+  b.engine.duty().record(DutyCycleLimiter::kBudgetUs * 19 / 20, start);
+  b.monitor.mutableLink(kFar)->airtime.record(5000000, start);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(start + 2 * kAutoEvalUs,
+                           evaluateUntilChange(autoB, b.monitor, start, 3, decision, &b.engine));
+  TEST_ASSERT_TRUE(decision.reason == AutoReason::DutyHigh);
+  // The user changes another device on the bridge node, which still has kFar on its list.
+  autoA.setControl(a.monitor, kOther, ProxyControl::Never);
+  a.pair.syncProxied();
+  a.pair.syncAuto();
+  advance(a, b, 1000000);
+  TEST_ASSERT_FALSE(b.monitor.isProxied(kFar));
+  TEST_ASSERT_FALSE(autoB.autoAdded(kFar));
+  TEST_ASSERT_TRUE(autoB.control(b.monitor, kOther) == ProxyControl::Never);
+  // The valve node's repeat brings the bridge node in line.
+  advance(a, b, 61000000);
+  TEST_ASSERT_FALSE(a.monitor.isProxied(kFar));
+  TEST_ASSERT_FALSE(autoA.autoAdded(kFar));
+}
+
+void test_auto_proxy_removes_nothing_that_spent_nothing() {
+  FakePort port;
+  LinkMonitor monitor;
+  ProxyEngine engine(port, monitor);
+  monitor.setBridge(kBridge);
+  trafficOf(monitor, {{kFar, 40}, {kThird, 40}}, 40, kMinute, 2 * kHour);
+  monitor.setProxied(kFar, true, ProxyDirection::ToValve);
+  monitor.setProxied(kThird, true, ProxyDirection::ToValve);  // The user's, and it spends it all.
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  autoProxy.setControl(monitor, kFar, ProxyControl::Auto);
+  const uint64_t start = 3 * kHour;
+  monitor.mutableLink(kThird)->airtime.record(30000000, start);
+  engine.duty().record(DutyCycleLimiter::kBudgetUs * 19 / 20, start);
+  AutoDecision decision = {};
+  TEST_ASSERT_EQUAL_UINT64(0, evaluateUntilChange(autoProxy, monitor, start, 5, decision, &engine));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+}
+
+void test_a_choice_the_user_took_back_makes_way_after_a_while() {
+  LinkMonitor monitor;
+  AutoProxy autoProxy;
+  for (size_t i = 0; i < kAutoEntries; i++) {
+    const uint8_t prefix[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(i)};
+    TEST_ASSERT_TRUE(autoProxy.setControl(monitor, prefix, ProxyControl::Never, ProxyDirection::Both, kMinute));
+    TEST_ASSERT_TRUE(autoProxy.takeOff(monitor, prefix, kMinute));  // Back to auto, with a stamp.
+  }
+  // The other node may not have heard of these yet.
+  TEST_ASSERT_FALSE(autoProxy.setControl(monitor, kFar, ProxyControl::Never, ProxyDirection::Both, 5 * kMinute));
+  TEST_ASSERT_TRUE(
+      autoProxy.setControl(monitor, kFar, ProxyControl::Never, ProxyDirection::Both, kMinute + kAutoStampKeepUs));
+  TEST_ASSERT_TRUE(autoProxy.control(monitor, kFar) == ProxyControl::Never);
+}
+
+void test_reconcile_makes_room_on_a_full_list_first() {
+  LinkMonitor monitor;
+  AutoProxy autoProxy;
+  for (size_t i = 0; i < kMaxProxied; i++) {
+    const uint8_t prefix[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(i)};
+    TEST_ASSERT_TRUE(autoProxy.setControl(monitor, prefix, ProxyControl::Always));
+  }
+  const uint8_t last[kPrefixLen] = {0xC0, 0, 0, 0, static_cast<uint8_t>(kMaxProxied - 1)};
+  TEST_ASSERT_TRUE(autoProxy.takeOff(monitor, last));
+  TEST_ASSERT_TRUE(autoProxy.setControl(monitor, kFar, ProxyControl::Always));
+  // A stale list from the other node: full, with `last` and without kFar.
+  monitor.setProxied(kFar, false);
+  monitor.setProxied(last, true);
+  TEST_ASSERT_EQUAL_size_t(kMaxProxied, monitor.proxiedCount());
+  TEST_ASSERT_TRUE(autoProxy.reconcile(monitor));
+  TEST_ASSERT_TRUE(monitor.isProxied(kFar));
+  TEST_ASSERT_FALSE(monitor.isProxied(last));
+}
+
+void test_two_nodes_without_roles_agree_on_what_auto_decided() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  AutoProxy autoB;
+  a.pair.setAutoProxy(&autoA);
+  b.pair.setAutoProxy(&autoB);
+  advance(a, b, 5000000);  // Neither hears the bridge: no roles, and neither decides.
+  TEST_ASSERT_FALSE(a.pair.rolesDecided());
+  const uint8_t added[] = {1, 0, 0, 1, 0xA0, 0, 0, 0, 2, 0x11, 0, 0};
+  TEST_ASSERT_TRUE(autoA.load(added, sizeof(added), a.port.clock));
+  for (int round = 0; round < 3; round++) {
+    advance(a, b, 61000000);
+    TEST_ASSERT_TRUE(autoA.autoAdded(kFar));  // The lower id settles it, and it does not swap.
+    TEST_ASSERT_TRUE(autoB.autoAdded(kFar));
+  }
+}
+
+// Outside the band the proxy may not send. Auto only keeps the list: it never starts the
+// proxy, there or anywhere, and the node stays silent.
+void test_auto_proxy_never_starts_the_proxy_outside_the_band() {
+  Node node(1, 100);
+  AutoProxy autoProxy;
+  node.pair.setAutoProxy(&autoProxy);
+  node.pair.setTransmitAllowed(false, node.port.clock);
+  farMissesTheBridge(node.monitor);
+  autoProxy.setEnabled(true);
+  AutoDecision decision = {};
+  const uint64_t added = evaluateUntilChange(autoProxy, node.monitor, 2 * kHour + kMinute, 3, decision, &node.engine);
+  TEST_ASSERT_NOT_EQUAL(0, added);
+  TEST_ASSERT_TRUE(node.monitor.isProxied(kFar));
+  for (int i = 0; i < 100; i++) {
+    node.port.clock += 100000;
+    node.pair.tick(node.port.clock);
+    node.engine.tick();
+  }
+  TEST_ASSERT_FALSE(node.pair.wanted());
+  TEST_ASSERT_FALSE(node.engine.proxyMode());
+  TEST_ASSERT_FALSE(node.pair.requestProxy(true, node.port.clock));  // Nor can the user.
+  TEST_ASSERT_EQUAL_size_t(0, node.port.sent.size());
+}
+
+void test_bad_auto_settings_from_the_other_node_are_refused() {
+  Node a(1, 100);
+  Node b(2, 200);
+  AutoProxy autoA;
+  a.pair.setAutoProxy(&autoA);
+  pairUp(a, b);
+  const uint32_t before = a.pair.rejected();
+  PairHeader header = {};
+  header.type = PairType::Auto;
+  std::memcpy(header.nodeId, b.nodeId, kNodeIdLen);
+  header.senderBoot = 200;
+  header.receiverBoot = 100;
+  header.counter = 1000000;
+  const uint8_t payload[] = {1, 1, 0xA0, 0, 0, 0, 2};  // Flags missing.
+  uint8_t datagram[kPairMaxDatagram];
+  const size_t length = sealPair(kSecret, sizeof(kSecret), header, payload, sizeof(payload), datagram);
+  a.pair.onDatagram(datagram, length, a.port.clock);
+  TEST_ASSERT_EQUAL_UINT32(before + 1, a.pair.rejected());
+  TEST_ASSERT_FALSE(autoA.enabled());
+  TEST_ASSERT_FALSE(a.pair.takeAutoChanged());
+}
+
+void test_status_shows_auto_proxy() {
+  static char buffer[kStatusJsonCapacity];
+  LinkMonitor monitor;
+  monitor.setBridge(kBridge);
+  trafficOf(monitor, {{kFar, 10}, {kOther, 40}}, 40, kMinute, 2 * kHour);
+  AutoProxy autoProxy;
+  autoProxy.setEnabled(true);
+  autoProxy.setControl(monitor, kOther, ProxyControl::Never);
+  AutoDecision decision = {};
+  std::memcpy(decision.device, kFar, kPrefixLen);
+  decision.added = true;
+  decision.reason = AutoReason::MissesBridge;
+  decision.direction = ProxyDirection::ToValve;
+  decision.rate = 0.25f;
+  decision.frames = 40;
+  decision.atUs = 3 * kHour;
+  autoProxy.record(decision);
+  StatusInput input = {};
+  input.monitor = &monitor;
+  input.autoProxy = &autoProxy;
+  input.autoDeciding = true;
+  input.firmware = "1.2.3";
+  input.variant = "esp32s3";
+  input.nowUs = 3 * kHour + 5000000;
+  TEST_ASSERT_TRUE(writeStatusJson(input, buffer, sizeof(buffer)));
+  for (const char* key : {"\"auto\":{\"enabled\":true,\"deciding\":true,\"log\":[{\"device\":\"a000000002\","
+                          "\"action\":\"add\",\"direction\":\"downlink\",\"reason\":\"misses_bridge\",\"rate\":0.250,"
+                          "\"frames\":40,\"age_s\":5.0}]}",
+                          "\"proxy_control\":\"never\",\"auto_rejected\":false",
+                          "\"proxy_control\":\"auto\",\"auto_rejected\":false", "\"proxy_control\":null"}) {
+    TEST_ASSERT_NOT_NULL_MESSAGE(std::strstr(buffer, key), key);
+  }
+  input.autoProxy = nullptr;
+  TEST_ASSERT_TRUE(writeStatusJson(input, buffer, sizeof(buffer)));
+  TEST_ASSERT_NOT_NULL(std::strstr(buffer, "\"auto\":null"));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_builders_match_the_python_vectors);
@@ -2777,5 +3508,36 @@ int main() {
   RUN_TEST(test_monitor_keeps_a_baseline_when_the_proxy_starts);
   RUN_TEST(test_advice_puts_the_most_urgent_first_and_drops_the_least);
   RUN_TEST(test_status_lists_the_advice_and_the_baseline);
+  RUN_TEST(test_auto_proxy_is_off_until_turned_on);
+  RUN_TEST(test_auto_proxy_adds_a_valve_that_misses_the_bridge_after_three_evaluations);
+  RUN_TEST(test_auto_proxy_adds_toward_the_bridge_a_valve_the_bridge_misses);
+  RUN_TEST(test_auto_proxy_waits_for_two_hours_of_measurement);
+  RUN_TEST(test_auto_proxy_leaves_good_valves_and_the_bridge_alone);
+  RUN_TEST(test_auto_proxy_does_not_flap_on_a_link_near_the_threshold);
+  RUN_TEST(test_auto_proxy_changes_the_list_once_per_half_hour_worst_first);
+  RUN_TEST(test_auto_proxy_keeps_to_the_limit_of_the_list);
+  RUN_TEST(test_auto_proxy_adds_nothing_while_the_budget_runs_low);
+  RUN_TEST(test_auto_proxy_obeys_never_and_always);
+  RUN_TEST(test_auto_proxy_takes_over_a_device_the_user_hands_it);
+  RUN_TEST(test_auto_proxy_waits_where_another_node_decides);
+  RUN_TEST(test_turning_auto_proxy_off_keeps_the_list);
+  RUN_TEST(test_auto_proxy_removes_a_valve_whose_link_recovered_and_waits_a_day);
+  RUN_TEST(test_auto_proxy_cannot_see_a_recovery_while_it_proxies);
+  RUN_TEST(test_auto_proxy_removes_a_valve_the_proxy_does_not_help_and_leaves_it_off);
+  RUN_TEST(test_auto_proxy_removes_its_largest_spender_when_the_budget_runs_out);
+  RUN_TEST(test_auto_proxy_settings_survive_a_restart);
+  RUN_TEST(test_a_full_auto_table_refuses_another_choice);
+  RUN_TEST(test_only_the_valve_node_decides_auto_proxy);
+  RUN_TEST(test_auto_settings_travel_to_the_other_node);
+  RUN_TEST(test_the_valve_node_repeats_auto_settings_and_the_list);
+  RUN_TEST(test_bad_auto_settings_from_the_other_node_are_refused);
+  RUN_TEST(test_a_lost_choice_on_the_bridge_node_is_not_undone);
+  RUN_TEST(test_stale_settings_of_the_bridge_node_keep_the_valve_nodes_decisions);
+  RUN_TEST(test_auto_proxy_removes_nothing_that_spent_nothing);
+  RUN_TEST(test_a_choice_the_user_took_back_makes_way_after_a_while);
+  RUN_TEST(test_reconcile_makes_room_on_a_full_list_first);
+  RUN_TEST(test_two_nodes_without_roles_agree_on_what_auto_decided);
+  RUN_TEST(test_auto_proxy_never_starts_the_proxy_outside_the_band);
+  RUN_TEST(test_status_shows_auto_proxy);
   return UNITY_END();
 }

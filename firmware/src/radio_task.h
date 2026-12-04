@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "auto_proxy.h"
 #include "link_monitor.h"
 #include "name_table.h"
 
@@ -18,6 +19,8 @@ struct Config {
   size_t proxiedCount;
   const tadogado::NameTable::Entry* names;  // kCapacity entries.
   const uint8_t* proxiedDirection;          // proxiedCount entries, a tadogado::ProxyDirection each.
+  const uint8_t* autoState;                 // As tadogado::AutoProxy::save wrote it.
+  size_t autoStateLength;
 };
 
 // Always starts in monitor mode, whatever was configured before the restart.
@@ -46,13 +49,25 @@ bool transmitAllowed();
 bool requestSurvey();
 
 // Returns false if the list of proxied devices is full. A device served in one
-// direction only has the frames of the other direction go directly.
+// direction only has the frames of the other direction go directly. A device put on the
+// list is the user's, which auto proxy never removes; one taken off is left to auto.
 bool setProxied(const uint8_t* prefix, bool enabled, tadogado::ProxyDirection direction);
+// The user's choice for a device, for auto proxy. Returns false if a table is full.
+bool setProxyControl(const uint8_t* prefix, tadogado::ProxyControl control);
 // Copies the packed prefixes to `out` and their directions to `directions`, which
 // each hold kMaxProxied entries.
 size_t proxiedDevices(uint8_t* out, uint8_t* directions);
 // True once after the other node of a pair changed the list.
 bool takeProxiedChanged();
+
+// Auto proxy manages the list of proxied devices, never the mode. The other node of a
+// pair gets the setting.
+void setAutoProxy(bool enabled);
+// Copies the settings of auto proxy to `out`, which holds kAutoStateMax bytes. Returns
+// the length.
+size_t autoProxyState(uint8_t* out);
+// True once after auto proxy changed the list, or the other node changed its settings.
+bool takeAutoChanged();
 
 // Returns false for an invalid name or a full table. The other node of a pair gets it.
 bool setName(const uint8_t* prefix, const char* name);

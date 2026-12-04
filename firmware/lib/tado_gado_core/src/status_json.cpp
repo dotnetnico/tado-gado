@@ -125,7 +125,7 @@ void writePair(Writer& w, const PairStatus* pair) {
 }
 
 void writeDevice(Writer& w, const DeviceLink& d, const LinkMonitor& monitor, const ProxyEngine* engine,
-                 const NameTable* names, uint64_t nowUs) {
+                 const NameTable* names, const AutoProxy* autoProxy, uint64_t nowUs) {
   const bool isBridge = monitor.hasBridge() && std::memcmp(d.prefix, monitor.bridge(), kPrefixLen) == 0;
   w.print("{\"device\":");
   w.prefix(d.prefix);
@@ -143,6 +143,12 @@ void writeDevice(Writer& w, const DeviceLink& d, const LinkMonitor& monitor, con
   w.print(",\"kind\":\"%s\",\"proxied\":%s,\"proxy_direction\":%s,\"frames\":%lu", isBridge ? "bridge" : "device",
           monitor.isProxied(d.prefix) ? "true" : "false", proxyDirection(monitor, d.prefix),
           static_cast<unsigned long>(d.frames));
+  if (autoProxy != nullptr && !isBridge) {
+    w.print(",\"proxy_control\":\"%s\",\"auto_rejected\":%s", proxyControlName(autoProxy->control(monitor, d.prefix)),
+            autoProxy->rejected(d.prefix) ? "true" : "false");
+  } else {
+    w.print(",\"proxy_control\":null,\"auto_rejected\":false");
+  }
   if (d.frames > 0) {
     w.print(",\"rssi_dbm\":%.1f,\"lqi\":%.1f,\"seconds_since_seen\":%.1f", d.rssiDbm, d.lqi,
             seconds(nowUs - d.lastSeenUs));
@@ -239,6 +245,24 @@ void writeAdvice(Writer& w, const Advice& a) {
   w.print("}");
 }
 
+void writeAuto(Writer& w, const AutoProxy* autoProxy, bool deciding, uint64_t nowUs) {
+  if (autoProxy == nullptr) {
+    w.print("null");
+    return;
+  }
+  w.print("{\"enabled\":%s,\"deciding\":%s,\"log\":[", autoProxy->enabled() ? "true" : "false",
+          deciding ? "true" : "false");
+  for (size_t i = 0; i < autoProxy->logCount(); i++) {
+    const AutoDecision& d = autoProxy->log(i);
+    w.print("%s{\"device\":", i > 0 ? "," : "");
+    w.prefix(d.device);
+    w.print(",\"action\":\"%s\",\"direction\":\"%s\",\"reason\":\"%s\",\"rate\":%.3f,\"frames\":%lu,\"age_s\":%.1f}",
+            d.added ? "add" : "remove", proxyDirectionName(d.direction), autoReasonName(d.reason), d.rate,
+            static_cast<unsigned long>(d.frames), seconds(nowUs - d.atUs));
+  }
+  w.print("]}");
+}
+
 void writeFrame(Writer& w, const RecentFrame& f, uint64_t nowUs) {
   w.print("{\"age_s\":%.1f,\"class\":\"%s\",\"length\":%u,\"rssi_dbm\":%.1f,\"lqi\":%u,\"src\":",
           seconds(nowUs - f.timestampUs), frameClassName(f.frameClass), f.length, f.rssiDbm, f.lqi);
@@ -329,7 +353,7 @@ bool writeStatusJson(const StatusInput& input, char* out, size_t capacity) {
         w.print(",");
       }
       first = false;
-      writeDevice(w, device, monitor, engine, input.names, input.nowUs);
+      writeDevice(w, device, monitor, engine, input.names, input.autoProxy, input.nowUs);
     }
   }
 
@@ -361,7 +385,9 @@ bool writeStatusJson(const StatusInput& input, char* out, size_t capacity) {
     }
     writeAdvice(w, advice[i]);
   }
-  w.print("],\"recent_frames\":[");
+  w.print("],\"auto\":");
+  writeAuto(w, input.autoProxy, input.autoDeciding, input.nowUs);
+  w.print(",\"recent_frames\":[");
   for (size_t i = 0; i < monitor.recentCount(); i++) {
     if (i > 0) {
       w.print(",");

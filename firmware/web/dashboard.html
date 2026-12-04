@@ -127,6 +127,10 @@
   summary { cursor: pointer; color: var(--accent); }
   dt { font-weight: 600; margin-top: 6px; }
   dd { margin: 0; color: var(--muted); }
+  .tag { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); margin-left: 6px; }
+  .autolog { list-style: none; padding: 0; margin: 8px 0 0; font-size: 13px; }
+  .autolog li { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .autolog li:last-child { border-bottom: none; }
 </style>
 </head>
 <body>
@@ -176,13 +180,18 @@
         <div id="advice"></div>
       </div>
       <div>
+        <div class="panel" id="autoPanel" hidden>
+          <div class="controls between"><h2>Auto proxy</h2><button id="autoButton" disabled>Turn on</button></div>
+          <p class="sub" id="autoState"></p>
+          <ul class="autolog" id="autoLog"></ul>
+        </div>
         <div class="panel">
           <h2>Checks</h2>
           <ul class="checks" id="checks"></ul>
         </div>
         <div class="panel">
           <h2>How advice works</h2>
-          <p class="sub">Fixed rules on what this node counts, run on the node itself. Advice that rests on a rate waits for 30 frames of a device. Each one shows the numbers it rests on. The node never changes a setting by itself: a button asks you first, and needs the admin token.</p>
+          <p class="sub">Fixed rules on what this node counts, run on the node itself. Advice that rests on a rate waits for 30 frames of a device. Each one shows the numbers it rests on. The node changes no setting by itself, unless you turn on auto proxy: then it keeps the list of proxied devices, but never switches the mode. A button asks you first, and needs the admin token.</p>
         </div>
       </div>
     </div>
@@ -385,12 +394,58 @@ function downlinkBelow(c) {
   return `<div class="sub">short ${percent(shortRate)} · long ${percent(longRate)}</div>`;
 }
 
+// With auto proxy on, a device is left to auto, never proxied, or always proxied in the
+// direction chosen. "auto" marks a device auto put on the list.
 function proxySelect(d, canControl) {
-  const value = !d.proxied ? 'off' : ['downlink', 'uplink'].includes(d.proxy_direction) ? d.proxy_direction : 'both';
+  const managed = state && state.auto && state.auto.enabled;
+  const direction = ['downlink', 'uplink'].includes(d.proxy_direction) ? d.proxy_direction : 'both';
+  const value = managed && ['auto', 'never'].includes(d.proxy_control) ? d.proxy_control : !d.proxied ? 'off' : direction;
   const option = (v, label) => `<option value="${v}" ${v === value ? 'selected' : ''}>${label}</option>`;
+  const way = v => managed ? `Always, ${DIRECTION[v].toLowerCase()}` : DIRECTION[v];
+  const auto = d.proxied ? `Auto: ${DIRECTION[direction].toLowerCase()}` : d.auto_rejected ? 'Auto: off, it did not help' : 'Auto: off';
+  // A device auto found it could not help stays off until it is handed back.
+  const retry = d.auto_rejected && !d.proxied ? option('retry', 'Auto: try again') : '';
+  const first = managed ? option('auto', auto) + retry + option('never', 'Never') : option('off', 'Off');
+  const tag = d.proxied && d.proxy_control === 'auto' ? '<span class="tag" title="Auto proxy put it on the list">auto</span>' : '';
   return `<select data-device="${escapeHtml(d.device)}" data-value="${value}" class="${d.proxied ? 'on' : ''}" ${canControl ? '' : 'disabled'}
       aria-label="Proxy for ${escapeHtml(d.name || d.device)}">
-    ${option('off', 'Off')}${option('both', 'Both ways')}${option('downlink', 'To the valve only')}${option('uplink', 'To the bridge only')}</select>`;
+    ${first}${option('both', way('both'))}${option('downlink', way('downlink'))}${option('uplink', way('uplink'))}</select>${tag}`;
+}
+
+// ---------------------------------------------------------------- Auto proxy
+// The node decides (auto_proxy.h); this puts its decisions into words.
+const AUTO_REASONS = {
+  misses_bridge: d => `It missed the bridge: downlink ACK ${percent(d.rate)} of ${d.frames.toLocaleString()}`,
+  bridge_misses: d => `The bridge missed it: uplink ACK ${percent(d.rate)} of ${d.frames.toLocaleString()}`,
+  unneeded: d => `It had already answered ${percent(d.rate)} of ${d.frames.toLocaleString()} frames itself`,
+  recovered: d => `It did well without the proxy: ACK ${percent(d.rate)} of ${d.frames.toLocaleString()}`,
+  duty_high: d => `The duty cycle budget was ${percent(d.rate)} used, and it spent the most`,
+};
+
+function autoEntry(d) {
+  const what = d.action === 'add' ? `added, ${(DIRECTION[d.direction] || d.direction).toLowerCase()}` : 'removed';
+  const why = AUTO_REASONS[d.reason] ? AUTO_REASONS[d.reason](d) : d.reason;
+  const when = d.age_s < 90 ? 'just now' : `${minutes(d.age_s)} ago`;
+  return `<li><strong>${label(d.device)}</strong> ${what}. ${escapeHtml(why)}. <span class="sub">${when}</span></li>`;
+}
+
+function renderAuto(s, canControl) {
+  const a = s.auto;
+  $('autoPanel').hidden = !a;
+  if (!a) return;
+  $('autoButton').textContent = a.enabled ? 'Turn off' : 'Turn on';
+  $('autoButton').className = a.enabled ? 'on' : '';
+  $('autoButton').disabled = !canControl;
+  $('autoState').textContent = !a.enabled
+    ? 'Off. When on, the node adds and removes proxied devices itself, from the advice. It never switches the mode.'
+    : a.deciding ? 'On. It looks every 10 minutes, and changes the list at most once in 30 minutes.'
+    : s.role === 'bridge' && s.pair && s.pair.peer_alive ? 'On. The valve node of the pair decides.'
+    : 'On, waiting for the other node: only the valve node of a pair decides.';
+  // Auto only keeps the list; outside the band the proxy cannot start at all.
+  if (a.enabled && s.radio && s.radio.transmit_allowed === false) {
+    $('autoState').textContent += ' The radio is outside 868.0-868.6 MHz, so proxy mode stays off: the list waits.';
+  }
+  $('autoLog').innerHTML = a.log.length ? a.log.map(autoEntry).join('') : '<li class="muted">No changes yet.</li>';
 }
 
 // ---------------------------------------------------------------- Advice
@@ -818,6 +873,7 @@ function render(s) {
   $('dutybar').style.width = Math.min(used * 100, 100) + '%';
   $('dutybar').className = used > 0.9 ? 'bad' : used > 0.7 ? 'warn' : '';
   renderAdvice(s, canControl);
+  renderAuto(s, canControl);
   renderWindow(s);
   renderBridge(s);
   renderTrains(s);
@@ -888,11 +944,13 @@ async function post(path, body) {
 }
 
 function setProxy(device, value) {
-  post('/api/proxy', {device, enabled: value !== 'off', direction: value === 'off' ? 'both' : value});
+  if (value === 'auto' || value === 'retry' || value === 'never') post('/api/proxy', {device, control: value === 'never' ? 'never' : 'auto'});
+  else post('/api/proxy', {device, enabled: value !== 'off', direction: value === 'off' ? 'both' : value});
 }
 
 function confirmProxy(device, value) {
-  return confirm(`Set the proxy of ${label(device).replace(/&#\d+;/g, '')} to "${DIRECTION[value]}"?`);
+  const choice = {auto: 'Auto', retry: 'Auto: try again', never: 'Never'}[value] || DIRECTION[value];
+  return confirm(`Set the proxy of ${label(device).replace(/&#\d+;/g, '')} to "${choice}"?`);
 }
 
 function rename(button) {
@@ -967,6 +1025,11 @@ $('modeButton').addEventListener('click', () => {
   const next = state.mode === 'proxy' ? 'monitor' : 'proxy';
   if (next === 'proxy' && !confirm('Proxy mode transmits on your heating network. Continue?')) return;
   post('/api/mode', {mode: next});
+});
+$('autoButton').addEventListener('click', () => {
+  const on = !state.auto.enabled;
+  if (on && !confirm('Auto proxy adds and removes proxied devices itself. In proxy mode that changes what the node transmits for. It never switches the mode. Turn it on?')) return;
+  post('/api/auto', {enabled: on});
 });
 $('surveyButton').addEventListener('click', () => post('/api/survey', {}));
 $('applyButton').addEventListener('click', () => {

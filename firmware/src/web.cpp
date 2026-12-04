@@ -55,9 +55,10 @@ struct PendingSaves {
   uint8_t pa = 0;
   bool proxied = false;
   bool names = false;
+  bool autoProxy = false;
   uint64_t sinceUs = 0;
 
-  bool any() const { return radio || power || proxied || names; }
+  bool any() const { return radio || power || proxied || names || autoProxy; }
 };
 
 PendingSaves pending;
@@ -242,13 +243,38 @@ esp_err_t handleSetMode(httpd_req_t* request, const char* json) {
   return replyJson(request, "{\"accepted\":true}");
 }
 
+void saveProxiedAndAuto() {
+  addPending([](PendingSaves& saves) {
+    saves.proxied = true;
+    saves.autoProxy = true;
+  });
+}
+
+// {"device", "control": "auto" or "never"} leaves a device to auto proxy, or keeps it off
+// the list. {"device", "enabled", "direction"} puts it on the list as the user's, or
+// takes it off and leaves it to auto.
 esp_err_t handleSetProxy(httpd_req_t* request, const char* json) {
   char device[16];
   uint8_t prefix[tadogado::kPrefixLen];
+  if (!tadogado::jsonStringField(json, "device", device, sizeof(device)) || !tadogado::parsePrefix(device, prefix)) {
+    return replyText(request, "400 Bad Request", "need a 5-byte device");
+  }
+  if (strstr(json, "\"control\"") != nullptr) {
+    char control[8];
+    if (!tadogado::jsonStringField(json, "control", control, sizeof(control)) ||
+        (strcmp(control, "auto") != 0 && strcmp(control, "never") != 0)) {
+      return replyText(request, "400 Bad Request", "control is \"auto\" or \"never\"");
+    }
+    const bool never = strcmp(control, "never") == 0;
+    if (!radio::setProxyControl(prefix, never ? tadogado::ProxyControl::Never : tadogado::ProxyControl::Auto)) {
+      return replyText(request, "409 Conflict", "auto proxy keeps choices for at most 28 devices");
+    }
+    saveProxiedAndAuto();
+    return replyJson(request, "{\"saved\":true}");
+  }
   bool enabled = false;
-  if (!tadogado::jsonStringField(json, "device", device, sizeof(device)) || !tadogado::parsePrefix(device, prefix) ||
-      !tadogado::jsonBoolField(json, "enabled", enabled)) {
-    return replyText(request, "400 Bad Request", "need a 5-byte device and a boolean enabled");
+  if (!tadogado::jsonBoolField(json, "enabled", enabled)) {
+    return replyText(request, "400 Bad Request", "need a boolean enabled, or a control");
   }
   // "both" when absent, as before v0.9.0.
   char direction[12] = "both";
@@ -265,9 +291,22 @@ esp_err_t handleSetProxy(httpd_req_t* request, const char* json) {
     return replyText(request, "400 Bad Request", "direction is \"both\", \"downlink\" or \"uplink\"");
   }
   if (!radio::setProxied(prefix, enabled, proxyDirection)) {
-    return replyText(request, "409 Conflict", "the proxy serves at most 16 devices");
+    return replyText(request, "409 Conflict",
+                     "the proxy serves at most 16 devices, and auto proxy keeps choices for at most 28");
   }
-  addPending([](PendingSaves& saves) { saves.proxied = true; });
+  saveProxiedAndAuto();
+  return replyJson(request, "{\"saved\":true}");
+}
+
+// {"enabled": true or false}. Auto proxy changes the list of proxied devices, never the
+// mode.
+esp_err_t handleSetAuto(httpd_req_t* request, const char* json) {
+  bool enabled = false;
+  if (!tadogado::jsonBoolField(json, "enabled", enabled)) {
+    return replyText(request, "400 Bad Request", "need a boolean enabled");
+  }
+  radio::setAutoProxy(enabled);
+  addPending([](PendingSaves& saves) { saves.autoProxy = true; });
   return replyJson(request, "{\"saved\":true}");
 }
 
@@ -352,6 +391,7 @@ const Endpoint kEndpoints[] = {
     {"/api/survey", HTTP_POST, handleSurvey, false},
     {"/api/mode", HTTP_POST, handleSetMode, false},
     {"/api/proxy", HTTP_POST, handleSetProxy, false},
+    {"/api/auto", HTTP_POST, handleSetAuto, false},
     {"/api/name", HTTP_POST, handleSetName, false},
     {"/api/update", HTTP_POST, handleUpdate, true},
 };
@@ -406,6 +446,10 @@ void flushPending(bool now) {
     const size_t count = radio::proxiedDevices(devices, directions);
     saveProxied(devices, directions, count);
   }
+  if (saves.autoProxy) {
+    uint8_t state[tadogado::kAutoStateMax];
+    saveAutoProxy(state, radio::autoProxyState(state));
+  }
   if (saves.names) {
     static tadogado::NameTable::Entry names[tadogado::NameTable::kCapacity];
     radio::copyNames(names);
@@ -451,6 +495,9 @@ bool begin(const String& adminToken, const String& name) {
 void loop() {
   if (radio::takeProxiedChanged()) {
     addPending([](PendingSaves& saves) { saves.proxied = true; });
+  }
+  if (radio::takeAutoChanged()) {
+    saveProxiedAndAuto();
   }
   if (radio::takeNamesChanged()) {
     addPending([](PendingSaves& saves) { saves.names = true; });

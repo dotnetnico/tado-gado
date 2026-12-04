@@ -28,7 +28,7 @@ uint32_t readU32(const uint8_t* in) {
 static_assert(kPairHeaderLen + kPairMaxPayload <= kHmacMaxMessage, "the MAC covers the header and payload");
 
 bool knownType(uint8_t type) {
-  return type >= static_cast<uint8_t>(PairType::Hello) && type <= static_cast<uint8_t>(PairType::Name);
+  return type >= static_cast<uint8_t>(PairType::Hello) && type <= static_cast<uint8_t>(PairType::Auto);
 }
 
 }  // namespace

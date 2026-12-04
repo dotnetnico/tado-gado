@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "auto_proxy.h"
 #include "frames.h"
 #include "link_monitor.h"
 #include "name_table.h"
@@ -33,8 +34,9 @@ constexpr size_t kPairAcksMax = 1 + kPairAcksPerMessage * kPairAckEntryLen;
 // flags, prefix, then the name without its terminator.
 constexpr size_t kPairNameMax = 1 + kPrefixLen + kMaxNameBytes;
 constexpr size_t largerOf(size_t a, size_t b) { return a > b ? a : b; }
+constexpr size_t kPairListsMax = largerOf(kPairProxiedMax, kAutoStateMax);
 constexpr size_t kPairMaxPayload =
-    largerOf(largerOf(kPairProxiedMax, kMaxFrameLen), largerOf(kPairAcksMax, kPairNameMax));
+    largerOf(largerOf(kPairListsMax, kMaxFrameLen), largerOf(kPairAcksMax, kPairNameMax));
 constexpr size_t kPairMaxDatagram = kPairHeaderLen + kPairMaxPayload + kPairMacLen;
 constexpr size_t kPairMaxSecret = 64;
 constexpr size_t kPairKeyLen = 32;
@@ -54,6 +56,7 @@ enum class PairType : uint8_t {
   Proxied = 5,   // The list of devices to serve, and in which directions.
   Acks = 6,      // ACKs this node heard, so the other can count them too.
   Name = 7,      // The name of a device.
+  Auto = 8,      // Auto proxy: on or off, and the user's choice per device (AutoProxy::save).
 };
 
 struct PairHeader {

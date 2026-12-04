@@ -10,13 +10,16 @@
 // seconds each window covers. "baseline" of a device has the counts of its day window
 // when the node last left monitor mode, as in "day"; the top-level "baseline" says how
 // long that window was and how long ago. "advice" lists what the rules in advice.h
-// found, the most urgent first.
+// found, the most urgent first. "auto" says whether auto proxy is on, whether this node
+// is the one that decides, and its latest decisions; "proxy_control" of a device is the
+// user's choice for it (auto_proxy.h).
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
 #include "advice.h"
+#include "auto_proxy.h"
 #include "link_monitor.h"
 #include "name_table.h"
 #include "pair_manager.h"
@@ -40,6 +43,8 @@ struct StatusInput {
   const Survey* survey;
   const NameTable* names;
   const PairStatus* pair;
+  const AutoProxy* autoProxy;  // nullptr on a node without the proxy.
+  bool autoDeciding;
   RadioStatus radio;
   const char* firmware;
   const char* variant;
